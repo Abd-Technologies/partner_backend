@@ -15,6 +15,7 @@
  *   10:00 PKT daily  — lifecycle               (paid plan mid/post-churn)
  *   19:00 PKT Sunday — weeklyCheckin           (active users, log weekly metrics)
  *   20:00 HER time   — lunaDaily               (paid + trial: log today's insights)
+ *   10:00 PKT daily  — periodLate              (3rd day past her cycle, once per cycle)
  *
  * Shared utilities:
  * getPhase, hasEverSent, recentlySent, buildBody, getPaidPlanUserIds, getTrialJourneyUserIds
@@ -32,6 +33,8 @@ const { sendTrialJourneyChurnedNudges } = require('./trialJourneyChurned');
 const { sendLifecycleNudges }           = require('./lifecycle');
 const { sendWeeklyCheckinReminders }    = require('./weeklyCheckin');
 const { sendLunaDailyNudges }           = require('./lunaDaily');
+const { sendPeriodLateNudges }          = require('./periodLate');
+const { sendTrialEndedNudges }          = require('./trialEnded');
 
 module.exports = {
   sendDownloadedUserNudges,
@@ -41,4 +44,6 @@ module.exports = {
   sendLifecycleNudges,
   sendWeeklyCheckinReminders,
   sendLunaDailyNudges,
+  sendPeriodLateNudges,
+  sendTrialEndedNudges,
 };

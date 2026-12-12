@@ -3,7 +3,7 @@ const { User, UserPlan, Plan, Wallet, ShippingSchedule } = require("../../models
 const ApiResponse = require("../../helper/ApiResponse");
 const bcrypt = require("bcryptjs");
 const { sign } = require("jsonwebtoken");
-const sentOtpMail = require("../../helper/sentOtpMail");
+
 var otp = require("otpauth");
 
 async function stripe_payment(req, res) {
@@ -54,7 +54,7 @@ async function stripe_payment(req, res) {
       wallet.status = true;
       await wallet.save();
 
-      sentOtpMail("Purchased Plan", `You have successfully purchased plan ID :$ ${dat.id} with amount of ${amount}`, req.user.email)
+      require("../../helper/mailer").planActive(req.user.id, { until: dat.expireDate });
       const response = ApiResponse("1", "Payment Done!", {});
       return res.json(response);
     })

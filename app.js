@@ -186,6 +186,8 @@ app.use('/admin/metrics', metricsAdminRoutes);
 app.use('/trial', trialRoutes);
 // Campaign offer pages (Nov 2026) — public, read-only. config/offers.json.
 app.use('/offer', require('./routes/FrontSite/offer'));
+// Personal payment page: her offer page + pay by transfer/slip or online (Dec 2026).
+app.use('/pay', require('./routes/FrontSite/pay'));
 app.use('/admin/diet-plan', dietPlanAdminRoutes);
 app.use('/users/diet-plan', dietPlanUserRoutes);
 
@@ -207,6 +209,13 @@ app.use("/public", privateFiles.publicGuard, express.static("./public"));
 
 // Initializing Server along with creating all the tables that exist in the models folder
 db.sequelize.sync().then(async () => {
+  // "Show in app" per package (Dec 2026). Idempotent, ON for every package.
+  try {
+    await require("./migrations/20261203120000-plan-show-in-app").up(db.sequelize.getQueryInterface(), db.Sequelize);
+    console.log("✅ Plan showInApp checked");
+  } catch (e) {
+    console.error("❌ Plan showInApp FAILED:", e.message);
+  }
   // CRM outbox table + indexes (Nov 2026). Idempotent. Failing here only
   // delays CRM events (helper/crmEvents.js keeps retrying), never the app.
   try {
@@ -363,6 +372,22 @@ db.sequelize.sync().then(async () => {
     console.log("✅ Payment check columns checked");
   } catch (e) {
     console.error("❌ Payment check columns FAILED:", e.message);
+  }
+  // Campaign offers (Dec 2026): offerKey on payment links + copy
+  // config/offers.json into the CampaignOffers table once. Idempotent.
+  try {
+    await require("./migrations/20261201130000-magic-link-offer-key").up(db.sequelize.getQueryInterface(), db.Sequelize);
+    const n = await require("./helper/campaignOffers").seedFromJson();
+    console.log(`✅ Campaign offers checked${n ? ` (${n} copied from offers.json)` : ""}`);
+  } catch (e) {
+    console.error("❌ Campaign offers setup FAILED:", e.message);
+  }
+  // Payment account country + currency columns (Dec 2026). Idempotent.
+  try {
+    await require("./migrations/20261201120000-payment-account-country").up(db.sequelize.getQueryInterface(), db.Sequelize);
+    console.log("✅ Payment account country columns checked");
+  } catch (e) {
+    console.error("❌ Payment account country columns FAILED:", e.message);
   }
   // Payment accounts: first start adds Fit Her's three accounts.
   try {

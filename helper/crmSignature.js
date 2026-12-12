@@ -47,6 +47,7 @@ function verifyCrmSigned(req, res, next) {
   // e.g. a payment link is then credited to her, as from the admin portal.
   const pid = hasBody ? parseInt(req.body.partner_user_id, 10) : NaN;
   req.user = { id: Number.isInteger(pid) && pid > 0 ? pid : null, userType: "Customer_Support_Representative", crmAgentName: agent };
+  req.crmVerified = true; // Dec 2026: lets handlers apply CRM-only rules (e.g. offer prices on payment links)
   next();
 }
 

@@ -7,7 +7,7 @@ const ApiResponse = require("../../helper/ApiResponse");
 const { isAdmin, adminsOnlyMessage } = require("../../helper/roles");
 
 const M = () => require("../../models");
-const FIELDS = ["kind", "provider", "title", "number", "iban", "branch", "swift", "note", "active", "sortOrder"];
+const FIELDS = ["kind", "provider", "title", "number", "iban", "branch", "swift", "note", "active", "sortOrder", "countryCode", "currency"];
 
 function view(a) {
   return {
@@ -22,6 +22,8 @@ function view(a) {
     note: a.note,
     active: !!a.active,
     sortOrder: a.sortOrder,
+    countryCode: a.countryCode || "PK",
+    currency: a.currency || "PKR",
   };
 }
 
@@ -43,12 +45,23 @@ function clean(body) {
   if (out.kind && !["wallet", "bank"].includes(out.kind)) out.kind = "wallet";
   if (out.number) out.number = out.number.replace(/\s/g, "");
   if (out.iban) out.iban = out.iban.replace(/\s/g, "").toUpperCase();
+  // Country: 2-letter ISO code (PK, AE, GB…); currency: 3 letters (PKR, AED…).
+  if (out.countryCode !== undefined) {
+    const cc = String(out.countryCode || "").toUpperCase();
+    out.countryCode = /^[A-Z]{2}$/.test(cc) ? cc : "PK";
+  }
+  if (out.currency !== undefined) {
+    const cur = String(out.currency || "").toUpperCase();
+    out.currency = /^[A-Z]{3}$/.test(cur) ? cur : "PKR";
+  }
   return out;
 }
 
 exports.listActive = async (req, res) => {
   try {
-    const rows = await require("../../helper/paymentAccounts").listActive();
+    // ?country=AE → that country's accounts (Pakistan's when it has none).
+    // No country → every active account (the CRM filters per woman itself).
+    const rows = await require("../../helper/paymentAccounts").listActive(req.query && req.query.country);
     return res.json(ApiResponse("1", "Payment accounts", { accounts: rows.map(view) }));
   } catch (e) {
     return res.json(ApiResponse("0", e.message, {}));

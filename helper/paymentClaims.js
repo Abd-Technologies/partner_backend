@@ -72,6 +72,12 @@ async function claimFor(user) {
           fresh.ocrData = { ...fd, waitingForSignup: false, planStartedAt: new Date().toISOString() };
           fresh.changed("ocrData", true);
           await fresh.save();
+        } else if (r.needsAdmin) {
+          // Dec 2026: a package change waits for an admin to confirm.
+          fresh.ocrData = { ...fd, waitingForSignup: false, needsAdminReason: r.error };
+          fresh.changed("ocrData", true);
+          await fresh.save();
+          require("./paymentVerify").notifySlipForReview(fresh, r.error).catch(() => {});
         } else {
           console.error(`[paymentClaims] slip ${img.id} for user ${user.id}: ${r.error}`);
         }
@@ -108,7 +114,11 @@ async function findAccountFor(link) {
     });
     const hits = users.filter((u) =>
       (tail.length === 10 && last10(u.phone) === tail) || (email.includes("@") && normEmail(u.email) === email));
-    return hits.length === 1 ? hits[0].id : null;
+    if (hits.length === 1) return hits[0].id;
+    // Her number and her email are on two accounts (e.g. her husband's phone):
+    // the email is the one she gave us for this payment.
+    const byEmail = hits.filter((u) => email.includes("@") && normEmail(u.email) === email);
+    return byEmail.length === 1 ? byEmail[0].id : null;
   } catch (e) {
     console.error("[paymentClaims] findAccountFor:", e.message);
     return null;
@@ -118,7 +128,10 @@ async function findAccountFor(link) {
 /** User afterCreate: run after the signup is committed, never fail it. */
 function onUserCreated(user, options) {
   const run = () => claimFor(user).catch((e) => console.error("[paymentClaims]", e.message));
-  const t = options && options.transaction;
+  let t = options && options.transaction;
+  // findOrCreate inside a transaction makes an inner one that never "commits";
+  // wait for the real one (trial starts never reached the CRM, Dec 2026).
+  while (t && t.parent) t = t.parent;
   if (t && typeof t.afterCommit === "function") t.afterCommit(run);
   else setImmediate(run);
 }

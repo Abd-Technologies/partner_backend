@@ -205,6 +205,25 @@ async function update_plan(req, res) {
   }
 }
 
+/** Dec 2026: a customer (not an admin / staff) is asking. */
+async function isCustomer(req) {
+  const id = req.user && req.user.id;
+  if (!id) return false;
+  const u = await User.findByPk(id, { attributes: ["userType"] });
+  return !!(u && u.userType === "User");
+}
+
+// Dec 2026: admin switch "Show in app" for one package (portal).
+async function set_plan_visibility(req, res) {
+  const planId = parseInt(req.body && req.body.planId, 10);
+  const show = req.body && (req.body.showInApp === true || req.body.showInApp === "true" || req.body.showInApp === 1);
+  const plan = planId ? await Plan.findByPk(planId) : null;
+  if (!plan) return res.json(ApiResponse("0", "Package not found", {}));
+  plan.showInApp = show;
+  await plan.save();
+  return res.json(ApiResponse("1", show ? "Package is now shown in the app" : "Package is now hidden from the app", { planId: plan.id, showInApp: show }));
+}
+
 async function get_plans(req, res) {
   try {
     const { code } = req.params;
@@ -276,6 +295,9 @@ async function get_plans(req, res) {
 
 
     // Loop through the data and group by plan
+    // Dec 2026: customers only see packages switched on in the portal.
+    if (await isCustomer(req)) prices = prices.filter((p) => !p.plan || p.plan.showInApp !== false);
+
     for (let i = 0; i < prices.length; i++) {
 
       let item = prices[i];
@@ -292,6 +314,7 @@ async function get_plans(req, res) {
           id: planC.id,
           title: planTitle,
           shortDescription: planC.shortDescription,
+          showInApp: planC.showInApp !== false,
           longDescription: planC.longDescription,
 
           countries: [
@@ -411,6 +434,7 @@ async function get_plans_admin(req, res) {
           catId: planC.CategoryId,
           subId: planC.SubCategoryId,
           shortDescription: planC.shortDescription,
+          showInApp: planC.showInApp !== false,
           longDescription: planC.longDescription,
           countries: [
             {
@@ -638,6 +662,7 @@ async function assignFreePlan(req, res) {
         user.usedFreeTrial = 1;
         await userPlan.save();
         await user.save();
+        require("../../../helper/planChanged").planChanged(user.id, { reason: "freePlan" });
         const response = ApiResponse(
           "1",
           `Free plan activated`,
@@ -775,39 +800,12 @@ async function cancelUserPlan(req, res) {
   }
 }
 
+// Removed (Dec 2026, Han): the admin "Plan expiring soon" push button.
+// Renewal pushes go out automatically (helper/renewalReminders.js:
+// plan ends tomorrow / today, results recap). Kept as a route that sends
+// nothing, so an old portal button gets a clear answer instead of an error.
 async function syncrhonize(req, res) {
-  try {
-    const today = new Date();
-    const thresholdDate = new Date();
-    thresholdDate.setDate(today.getDate() + 5); // 5 days from now
-
-    const userPlans = await UserPlan.findAll({
-      attributes: ["expireDate"],
-      where: {
-        expireDate: {
-          [sequelize.Op.between]: [today, thresholdDate], // Between today and 5 days from now
-        },
-      },
-      include: [{ model: User, attributes: ["deviceToken"] }],
-    });
-    const deviceTokens = userPlans.map((userPlan) =>
-      userPlan.User ? userPlan.User.deviceToken : null
-    );
-
-    // Remove null values
-    const validDeviceTokens = deviceTokens.filter(
-      (deviceToken) => deviceToken !== null
-    );
-    let notiData = {
-      title: "Plan expiring soon",
-      body: "Your Plan is about to expire",
-    };
-    sendNotification(validDeviceTokens, notiData, { type: "planExpiring" });
-    let response = ApiResponse("1", "DAta", {});
-    return res.json(response);
-  } catch (error) {
-    return res.json(ApiResponse("0", error.message, {}));
-  }
+  return res.json(ApiResponse("0", "This button was removed. Renewal reminders now go out automatically.", {}));
 }
 
 async function payment(req, res) {
@@ -924,6 +922,13 @@ async function payment_success_directpay(req, res) {
       approvalSource: "auto",
       notify: { title: "Plan activated!", body: "Payment received — your Fit Her plan is now active. Welcome!" },
     });
+    if (result.needsAdmin) {
+      // Dec 2026: a package change waits for an admin; her current plan
+      // keeps running until then.
+      require("../../../helper/paymentVerify").notifySlipForReview(img, result.error).catch(() => {});
+      const user = await User.findOne({ where: { id: userId }, attributes: SAFE_USER });
+      return res.json(ApiResponse("1", "Payment received, we're confirming it. Your plan changes as soon as it's confirmed.", { user, pendingReview: true }));
+    }
     if (!result.ok) {
       console.error("[directpay] activation failed:", result.error);
       return res.json(ApiResponse("0", "We couldn't start your plan. Please send the receipt to support.", {}));
@@ -983,29 +988,26 @@ async function payment_success_admin(req, res) {
       return res.status(404).json(response);
     }
 
-    // Update user status
+    // Dec 2026: through helper/packageChange.js like every purchase, so
+    // an assigned plan on top of a live one keeps her days and follows the
+    // renewal / upgrade / downgrade rules. The package's own dietitian
+    // wins; the request's dietitian / trainer are fallbacks.
+    await require("../../../helper/packageChange").startPackage({
+      userId,
+      planId,
+      newPlanDays: days,
+      price: planData?.price,
+      durationIdPlan: null,
+      dietitianId,
+      trainerId,
+    });
+
+    // Dec 2026: active only once the package really started (was set
+    // before; a failed start left her "active" with no plan), then tell
+    // her app to reload home.
     user.status = true;
     await user.save();
-
-    // Create and save new user plan
-    let userPlan = new UserPlan();
-    let now = new Date(); // Create a Date object
-    userPlan.buyingDate = now;
-    userPlan.expireDate = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
-    userPlan.price = planData?.price;
-    userPlan.userId = userId;
-    userPlan.PlanId = planId;
-    userPlan.status = true;
-    userPlan.trainerId = trainerId;
-    // The Plan itself carries its own dietitianId (each package/SKU has
-    // its dietitian baked in — set once on the Plan, not re-typed per
-    // approval). Prefer that over whatever the admin request body sends,
-    // falling back to the body value only if this Plan has no dietitian
-    // configured (e.g. a workout-only plan, or a legacy plan predating
-    // this field).
-    userPlan.dietitianId =
-      planData.dietitianId != null ? planData.dietitianId : dietitianId;
-    await userPlan.save();
+    require("../../../helper/planChanged").planChanged(userId, { reason: "planAssigned" });
 
     // Generate response (never send the password hash / push token)
     const safeUser = await User.findOne({ where: { id: userId }, attributes: SAFE_USER });
@@ -1066,26 +1068,9 @@ async function addImage(req, res) {
     }
 
     // ─── Duplicate detection — has this transaction ref ever been used? ───
-    if (ocrResult?.refNumber) {
-      const dup = await PlanImage.findOne({
-        attributes: ['id', 'UserId', 'createdAt', 'verifyStatus'],
-        where: { ocrTransactionId: ocrResult.refNumber },
-      });
-      // Oct 2026: a slip the admin rejected can't be sent again.
-      if (dup && dup.verifyStatus === 'rejected') {
-        return res.status(200).json(ApiResponse('0',
-          'This payment slip was not approved before, so it can\'t be used again. Please contact support.',
-          { duplicateOf: dup.id, rejected: true }
-        ));
-      }
-      if (dup) {
-        console.warn(`⚠️ Duplicate transaction ID in addImage: ${ocrResult.refNumber} already used by PlanImage id=${dup.id}`);
-        return res.status(200).json(ApiResponse('0',
-          'This payment slip has already been used. Each transaction can only be redeemed once. Contact support if you believe this is an error.',
-          { duplicateOf: dup.id }
-        ));
-      }
-    }
+    const { check: reuseCheck, RECHECK_REASON } = require("../../../helper/slipReuse");
+    const reuse = await reuseCheck({ ref: ocrResult?.refNumber, userId });
+    if (!reuse.ok) return res.status(200).json(ApiResponse('0', reuse.message, reuse.data));
 
     // ─── Decide auto-approve vs admin queue ───
     let autoApproved = false;
@@ -1094,19 +1079,27 @@ async function addImage(req, res) {
     // within 3 days + amount. Anything else waits for the admin, with why.
     // Expected amount from the server's prices, not the phone's number.
     let expectedAmount = parseInt(price, 10);
+    let foreign = null; // price in another currency: a person checks the slip
     try {
-      const real = await require("../../../helper/slipRules").expectedPriceFor({ userId, planId, durationId, clientPrice: price });
-      if (real != null) expectedAmount = real;
+      const real = await require("../../../helper/slipRules").slipPriceFor({ userId, planId, durationId, clientPrice: price });
+      if (real.expected != null) expectedAmount = real.expected;
+      foreign = real.foreign;
     } catch (e) { console.warn("[addImage] expected price:", e.message); }
     let slipDecision = null;
     try {
       slipDecision = await require("../../../helper/slipRules").decideSlip(ocrResult, expectedAmount);
       autoApproved = slipDecision.autoApproved;
       approvalReason = slipDecision.reason;
+      if (foreign) {
+        autoApproved = false;
+        approvalReason = `The price is ${foreign} ${expectedAmount}, not rupees — please check the slip by hand`;
+      }
     } catch (e) {
       console.error("[slipRules] decide failed:", e.message);
       approvalReason = "Slip check failed — admin review";
     }
+
+    if (reuse.recheck) { autoApproved = false; approvalReason = RECHECK_REASON; }
 
     // Create the PlanImage row
     const newImage = new PlanImage();
@@ -1186,12 +1179,22 @@ async function addImage(req, res) {
       ? 'Payment verified — your plan is now active!'
       : 'Payment slip received. Our team is verifying and you will be notified shortly.';
 
+    // Dec 2026: send her fresh account back (like DirectPay does), so the
+    // app can update user.status / home without a pull-to-refresh.
+    // refreshHome tells the app to reload its home data now.
+    let freshUser = null;
+    try {
+      freshUser = await User.findOne({ where: { id: userId }, attributes: SAFE_USER });
+    } catch (e) { console.warn("[addImage] fresh user:", e.message); }
+
     return res.status(200).json(ApiResponse("1", userMessage, {
       autoApproved,
       verificationStatus: autoApproved ? 'verified' : 'pending_review',
       userPlanActivated:  !!activationResult?.ok,
       userPlanId:         activationResult?.userPlanId || null,
       planImageId:        newImage.id,
+      user:               freshUser,
+      refreshHome:        !!activationResult?.ok,
       ocrSummary: ocrResult ? {
         confidence:       ocrResult.confidence,
         amount:           ocrResult.amount,
@@ -1215,7 +1218,7 @@ async function getAllPlanImages(req, res) {
       where: { status: true },
       order: [['createdAt', 'DESC']], // Order by createdAt descending
       // + slip check results so the admin sees why it wasn't auto-approved.
-      attributes: ["id", "image", "price", "ocrData", "ocrAmount", "ocrDate", "ocrTransactionId", "createdAt"],
+      attributes: ["id", "image", "price", "ocrData", "ocrAmount", "ocrDate", "ocrTransactionId", "createdAt", "UserId", "PlanId", "magicPaymentLinkId"],
       include: [
         {
           model: User,
@@ -1239,7 +1242,51 @@ async function getAllPlanImages(req, res) {
       ]
     });
 
-    return res.json(ApiResponse("1", "Plan Images", { data }));
+    // Dec 2026: what approving each slip will do (renewal / upgrade /
+    // downgrade / switch / new), for the portal's slip screen.
+    const pkg = require("../../../helper/packageChange");
+    // Paid before she has an app account: her email and phone are on her payment link.
+    const linkIds = data.filter((x) => !x.UserId && x.magicPaymentLinkId).map((x) => x.magicPaymentLinkId);
+    const links = linkIds.length
+      ? await require("../../../models").MagicPaymentLink.findAll({ where: { id: { [Op.in]: linkIds } }, attributes: ["id", "email", "phone"] })
+      : [];
+    const linkBy = new Map(links.map((l) => [l.id, l]));
+    const rows = [];
+    for (const img of data) {
+      const row = img.toJSON();
+      const payLink = img.UserId ? null : linkBy.get(img.magicPaymentLinkId);
+      let slipData = row.ocrData;
+      if (typeof slipData === "string") { try { slipData = JSON.parse(slipData); } catch (_) { slipData = null; } }
+      // Approved already; her plan starts when she signs up (nothing for the admin to do).
+      row.waitingForSignup = !img.UserId && !!slipData && slipData.waitingForSignup === true;
+      if (!img.UserId) row.payer = { email: payLink ? payLink.email : null, phone: payLink ? payLink.phone : null };
+      try {
+        if (img.UserId && img.PlanId) {
+          const now = new Date();
+          const cls = await pkg.classify({ userId: img.UserId, planId: img.PlanId, paidAt: new Date(img.createdAt || now), now });
+          let cancelsCalls = false;
+          if (cls.source && cls.kind !== "new" && cls.kind !== "renewal") {
+            const sameDietitian = cls.newPlan.dietitianId && cls.newPlan.dietitianId === cls.source.get("dietitianId");
+            if (!sameDietitian) {
+              const { Appointment } = require("../../../models");
+              cancelsCalls = (await Appointment.count({
+                where: { planId: cls.source.id, date: { [Op.gte]: now }, status: { [Op.in]: ["pending", "confirmed"] } },
+              })) > 0;
+            }
+          }
+          row.packageChange = {
+            kind: cls.kind,
+            fromTitle: cls.source && cls.source.Plan ? cls.source.Plan.title : null,
+            live: !!cls.current,
+            cancelsCalls,
+          };
+        }
+      } catch (e) {
+        console.warn("[getAllPlanImages] package change:", e.message);
+      }
+      rows.push(row);
+    }
+    return res.json(ApiResponse("1", "Plan Images", { data: rows }));
   } catch (error) {
     console.error("Error fetching plan images:", error);
     return res.status(200).json(ApiResponse("0", "Something went wrong", {}));
@@ -1267,11 +1314,12 @@ try {
 
   if (rejected) {
     if (!image) return res.json(ApiResponse("0", "Slip not found", {}));
-    await require("../../../helper/purchaseLedger").slipRejected(image, req.user ? req.user.id : null);
+    await require("../../../helper/purchaseLedger").slipRejected(image, req.user ? req.user.id : null, rejectReason);
     // Oct 2026: the slip is KEPT, marked rejected (was deleted). status
     // null = not waiting (true) and not approved (false), so it leaves the
     // approval list and never counts as a sale. Keeping it means the same
     // transaction / reference ID can't be uploaded again.
+    const firstTime = image.verifyStatus !== "rejected";
     const data = image.ocrData && typeof image.ocrData === "object" ? { ...image.ocrData } : {};
     data.rejectReason = rejectReason;
     data.rejectedAt = new Date().toISOString();
@@ -1292,6 +1340,7 @@ try {
       } catch (e) { console.warn("[approvedImage] reopen link:", e.message); }
     }
 
+    if (firstTime) require("../../../helper/mailer").paymentRejected(image, rejectReason);
     if (user?.deviceToken) {
       let rejectionNotification = {
         title: "Payment slip not approved",
@@ -1320,6 +1369,10 @@ try {
       image.ocrData = { ...d };
       image.changed("ocrData", true);
       await image.save();
+      require("../../../helper/mailer").paymentConfirmed(image);
+      // The CRM tells her on WhatsApp.
+      const payLink = image.magicPaymentLinkId ? await require("../../../models").MagicPaymentLink.findByPk(image.magicPaymentLinkId) : null;
+      require("../../../helper/crmHooks").paymentLinkUpdate(payLink, image, { status: "verified_waiting_signup", method: "admin" }).catch(() => {});
     }
     return res.json(ApiResponse("1", `Approved. Her plan starts when she signs up with ${d.payerPhone || "the phone the rep used"}.`, { waitingForSignup: true }));
   }
@@ -1327,41 +1380,22 @@ try {
   const newPlanDays = parseInt(str.match(/\d+/)[0], 10);
   const now = new Date();
 
-  // Check if user already has the same active plan
-  let existingPlan = await UserPlan.findOne({
-    where: {
-      userId: image.UserId,
-      PlanId: image.PlanId,
-      expireDate: { [Op.gte]: now }, // Active plan
-      status: true,
-    },
+  // Dec 2026: every purchase goes through helper/packageChange.js
+  // (renewal / upgrade / downgrade / switch / new). An admin approval
+  // confirms the money, so package changes start right away here.
+  const started = await require("../../../helper/packageChange").startPackage({
+    userId: image.UserId,
+    planId: image.PlanId,
+    newPlanDays,
+    price: image.price,
+    durationIdPlan: image?.PriceDuration?.id,
+    paidAt: image.createdAt ? new Date(image.createdAt) : now,
+    now,
   });
-
-  if (existingPlan) {
-    // Calculate remaining days of existing plan
-    const remainingTime = existingPlan.expireDate.getTime() - now.getTime();
-    const remainingDays = Math.ceil(remainingTime / (1000 * 60 * 60 * 24));
-
-    // Extend the plan by adding remaining + new days
-    const totalDays = remainingDays + newPlanDays;
-    existingPlan.expireDate = new Date(now.getTime() + totalDays * 24 * 60 * 60 * 1000);
-    existingPlan.buyingDate = now;
-    existingPlan.price = image.price;
-    existingPlan.durationIdPlan = image?.PriceDuration?.id;
-
-    await existingPlan.save();
-  } else {
-    // No existing plan, create new one
-    existingPlan = await UserPlan.create({
-      buyingDate: now,
-      expireDate: new Date(now.getTime() + newPlanDays * 24 * 60 * 60 * 1000),
-      userId: image.UserId,
-      PlanId: image.PlanId,
-      price: image.price,
-      durationIdPlan: image?.PriceDuration?.id,
-      status: true,
-    });
-  }
+  let existingPlan = started.plan;
+  // Dec 2026: active as soon as the package starts (was set further down,
+  // after steps that can fail).
+  await User.update({ status: true }, { where: { id: image.UserId } });
 
   image.status = 0;
   await image.save();
@@ -1416,12 +1450,20 @@ try {
   }
 
   if (user?.deviceToken) {
-    let approvalNotification = {
+    const planRow = await Plan.findByPk(image.PlanId, { attributes: ["title"] });
+    let approvalNotification = require("../../../helper/packageChange").approvalMessage(started.kind, {
+      planTitle: planRow ? planRow.title : null,
+      expireDate: started.plan.expireDate,
+      carriedDays: started.carriedDays,
+    }) || {
       title: "Congratulations!",
       body: "Your package has been approved. Enjoy the best services.",
     };
-    sendNotification([user.deviceToken], approvalNotification, { type: "paymentApproved" });
+    sendNotification([user.deviceToken], approvalNotification, { type: "paymentApproved", refresh: "plan" });
   }
+
+  // Dec 2026: her app reloads home now (socket), no pull-to-refresh.
+  require("../../../helper/planChanged").planChanged(image.UserId, { reason: "slipApproved" });
 
   return res.json(ApiResponse("1", "Plan approved and assigned to user", {}));
 } catch (error) {
@@ -1434,6 +1476,7 @@ try {
 async function get_plans_based_on_sub_categories(req, res) {
   const { subCategoryId } = req.params;
   let data = await Plan.findAll({ where: { subCategoryId: subCategoryId } });
+  if (await isCustomer(req)) data = data.filter((p) => p.showInApp !== false);
   let response = ApiResponse("1", "Data", { plans: data });
   return res.json(response);
 }
@@ -1614,6 +1657,7 @@ module.exports = {
   get_all_plans,
   getAllActivePlans,
   get_plans,
+  set_plan_visibility,
   syncrhonize,
   addImage,
   getAllPlanImages,

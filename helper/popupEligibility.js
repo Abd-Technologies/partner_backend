@@ -175,10 +175,13 @@ const PUSH_ON_ELIGIBLE = {
   //   title: "You made it to Day 30!",
   //   body: "Share your progress and see how far you've come.",
   // },
-  POPUP_RENEW_PLAN: {
-    title: "Keep your momentum going",
-    body: "Your plan is coming to an end. Renew to keep your progress on track.",
-  },
+  // Push OFF (Dec 2026): the "your results" recap (helper/renewalRecap.js)
+  // and the ends tomorrow / today pushes cover the last week. The in-app
+  // renew pop-up still shows.
+  // POPUP_RENEW_PLAN: {
+  //   title: "Keep your momentum going",
+  //   body: "Your plan is coming to an end. Renew to keep your progress on track.",
+  // },
 };
 const PUSH_HOUR_FROM = 10; // PKT, inclusive
 const PUSH_HOUR_TO = 21; // PKT, exclusive
@@ -624,7 +627,11 @@ async function retireOlderReviews(userId, newerVariable, olderVariables) {
 async function evalRenewPlan(user, plans) {
   // Guardrail: "renew your plan" makes no sense for a free trial's
   // system-placeholder UserPlan — see evalDay15Progress.
-  const plan = plans.find((p) => p.firstPlanDeliveredAt && !p.isTrial);
+  // Dec 2026: every paid package (workout only ones never get a delivered
+  // diet plan, so they never saw this). The package that ends last decides.
+  const plan = plans
+    .filter((p) => !p.isTrial)
+    .sort((a, b) => new Date(b.expireDate) - new Date(a.expireDate))[0];
   if (!plan) return;
 
   // On a running free trial: no "renew" (Oct 2026). Her trial cards
@@ -646,7 +653,27 @@ async function evalRenewPlan(user, plans) {
   // 30-day package came after expiry (never shown), and on longer
   // packages said "your plan is ending" at day 30.
   const left = daysLeft(plan.expireDate);
-  if (left == null || left > RENEW_WINDOW_DAYS) return;
+  if (left == null || left > RENEW_WINDOW_DAYS) {
+    // Dec 2026: renewed early (same package extended, no second plan runs
+    // past it): close an open "renew" popup so she isn't told her plan is
+    // ending after she paid.
+    if (left != null) {
+      await PendingPopupState.update(
+        { completedAt: new Date() },
+        { where: { userId: user.id, popupVariable: "POPUP_RENEW_PLAN", completedAt: null } }
+      );
+    }
+    return;
+  }
+
+  // Dec 2026: she has paid, the slip is waiting for approval: no "renew".
+  if (await require("./renewalReminders").hasPendingPayment(user.id)) {
+    await PendingPopupState.update(
+      { completedAt: new Date() },
+      { where: { userId: user.id, popupVariable: "POPUP_RENEW_PLAN", completedAt: null } }
+    );
+    return;
+  }
 
   // Already renewed: another paid package runs past this one.
   const renewed = plans.some(
@@ -697,6 +724,7 @@ async function evalRenewPlan(user, plans) {
   // Eligible from Day 30 onwards while plan is still active.
   await setEligible(user.id, "POPUP_RENEW_PLAN", nowPkt().toDate(), {
     userPlanId: plan.id,
+    daysLeft: left, // Dec 2026: the app ranks it higher in the last 2 days
   });
 }
 
@@ -735,6 +763,14 @@ async function evalPlanEnded(user) {
     { where: { userId: user.id, popupVariable: { [Op.in]: PAID_ONLY_POPUPS }, completedAt: null } }
   );
   if (!ended) return;
+  // Dec 2026: she has paid, the slip is waiting for approval: no "renew".
+  if (await require("./renewalReminders").hasPendingPayment(user.id)) {
+    await PendingPopupState.update(
+      { completedAt: new Date() },
+      { where: { userId: user.id, popupVariable: "POPUP_RENEW_PLAN", completedAt: null } }
+    );
+    return;
+  }
   const recent = await PendingPopupState.findOne({
     where: { userId: user.id, popupVariable: "POPUP_RENEW_PLAN" },
     order: [["createdAt", "DESC"]],

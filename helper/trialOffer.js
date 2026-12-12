@@ -53,8 +53,9 @@ function roundPrice(v) {
 }
 
 async function countryPrices(countryName) {
-  const base = (whereCountry, wherePrice) =>
-    Price.findAll({
+  // A package the admin hid ("Show in app" off) is not sold, gift or not.
+  const base = async (whereCountry, wherePrice) =>
+    (await Price.findAll({
       where: wherePrice,
       include: [
         { model: PriceDurations, as: 'priceDuration' },
@@ -70,7 +71,7 @@ async function countryPrices(countryName) {
           where: { title: { [Op.notIn]: ['Free Trial', TRIAL_PLAN_TITLE] } },
         },
       ],
-    });
+    })).filter((r) => !r.plan || r.plan.showInApp !== false);
   let rows = countryName ? await base({ name: countryName }, undefined) : [];
   if (rows.length === 0) rows = await base(null, { isDefault: true });
   return rows;
@@ -81,10 +82,10 @@ function isCombined(plan) {
   return require('./planKind').planTypeOf(plan) === 'combined';
 }
 
-async function buildOfferItems(userId, countryName) {
+async function buildOfferItems(userId, countryName, percent = null) {
   const rows = await countryPrices(countryName);
   if (rows.length === 0) return null;
-  const pct = getOfferPercent();
+  const pct = percent || getOfferPercent();
 
   // Recommend the full package (workout + diet) when there is one.
   const combined = rows.find((r) => isCombined(r.plan));
@@ -99,7 +100,7 @@ async function buildOfferItems(userId, countryName) {
         planTitle: r.plan.title,
         planDescription: r.plan.shortDescription || null,
         durationId: r.priceDuration.id,
-        days: Number(r.priceDuration.duration) || null,
+        days: parseInt((String(r.priceDuration.duration).match(/\d+/) || [])[0], 10) || null, // "30" or "30 days"
         listPrice: list,
         offerPrice: roundPrice(list * (1 - pct / 100)),
         recommended: r.plan.id === recommendedPlanId,
@@ -255,22 +256,9 @@ async function getTrialSummary(userId, countryName, { peek = false } = {}) {
   // Nov 2026: "paid" = a real paid plan, not user.status (a running trial
   // turns status on too, so trial women never got their offer).
   const paid = !!journey.convertedAt || (await hasRealPaidPlan(userId));
-  const eligible = (w.lastDay || w.ended) && !paid;
-  // peek: the home recap card only reads; the offer (and its countdown)
-  // starts when she opens her summary.
-  if (!offer && eligible && !peek) {
-    const built = await buildOfferItems(userId, countryName);
-    if (built && built.items.length) {
-      offer = await TrialOffer.create({
-        userId,
-        percent: getOfferPercent(),
-        country: built.country,
-        currency: built.currency,
-        items: built.items,
-        expiresAt: new Date(Date.now() + getOfferHours() * 3600000),
-      });
-    }
-  }
+  // Dec 2026: her gift starts by itself on her last day and its 48 hours are
+  // fixed (helper/trialGift.js). Opening it late no longer starts it.
+  if (!offer && !paid) offer = await require('./trialGift').ensure(userId, countryName);
 
   let offerOut = null;
   if (offer) {
@@ -465,6 +453,8 @@ async function sendTrialLastDayPushes() {
 
 module.exports = {
   hasRealPaidPlan,
+  buildOfferItems,
+  roundPrice,
   trialWindow,
   getTrialSummary,
   sendTrialLastDayPushes,

@@ -3,7 +3,7 @@
 // Stored in AppSettings (key "trialDays"). Read is sync and cached so
 // getTrialDays() in helper/trialState.js stays sync for every caller;
 // the cache is refreshed at start-up, every minute, and on save.
-// No admin value saved yet → TRIAL_DAYS from .env → 3.
+// No admin value saved yet → TRIAL_DAYS from .env → 7.
 const KEY = "trialDays";
 const MIN_DAYS = 1;
 const MAX_DAYS = 14; // the AI trial meal plan supports up to 14 days

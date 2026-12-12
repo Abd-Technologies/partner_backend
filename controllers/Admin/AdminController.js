@@ -19,6 +19,7 @@ module.exports = {
   update_plan: plans.update_plan,
   edit_plan: plans.edit_plan,
   activate_plan: plans.activate_plan,
+  set_plan_visibility: plans.set_plan_visibility,
   block_plan: plans.block_plan,
   get_all_users: users.get_all_users,
   activate_user: users.activate_user,

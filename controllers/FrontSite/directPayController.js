@@ -26,28 +26,18 @@ exports.createDirectPayPayment = async (req, res) => {
       return res.json({ status: "0", message: "User not loggedIn!" });
     }
 
-    // 1. The amount must be a real price of this plan right now: one of its
-    //    Price rows, or her live end-of-trial offer price (helper/trialOffer.js).
-    const { Price, TrialOffer } = require("../../models");
-    const prices = planId ? await Price.findAll({ where: { planId }, attributes: ["id", "priceAmount", "durationId"] }) : [];
-    let match = prices.find((p) => Number(p.priceAmount) > 0 && Number(p.priceAmount) === Number(amount));
-    if (!match && planId && TrialOffer) {
-      try {
-        const offer = await TrialOffer.findOne({ where: { userId, redeemedAt: null } });
-        if (offer && new Date(offer.expiresAt) > new Date()) {
-          const items = typeof offer.items === "string" ? JSON.parse(offer.items) : offer.items;
-          const item = (items || []).find(
-            (i) => Number(i.planId) === Number(planId) && Number(i.offerPrice) > 0 && Number(i.offerPrice) === Number(amount)
-          );
-          if (item) match = { priceAmount: item.offerPrice, durationId: item.durationId };
-        }
-      } catch (e) {
-        console.warn("[directpay] trial offer check:", e.message);
-      }
+    // 1. The amount must be a real RUPEE price of this plan right now: one of
+    //    its prices, or her live end-of-trial offer price. DirectPay charges
+    //    rupees, so a price in another currency (AED 150) must never go
+    //    through as Rs 150 (helper/rupees.js).
+    const { pricesOf, trialOfferPrices, RUPEES_ONLY } = require("../../helper/rupees");
+    const list = [...(await pricesOf(planId)), ...(await trialOfferPrices(userId, planId))]
+      .filter((p) => p.amount === Number(amount));
+    const hit = list.find((p) => p.rupees);
+    if (!hit) {
+      return res.json({ status: "0", message: list.length ? RUPEES_ONLY : "Price changed, please refresh plans" });
     }
-    if (!match) {
-      return res.json({ status: "0", message: "Price changed, please refresh plans" });
-    }
+    const match = { priceAmount: hit.amount, durationId: hit.durationId };
 
     // 2. Amount → paisas
     const amountPaisas = toPaisas(amount);

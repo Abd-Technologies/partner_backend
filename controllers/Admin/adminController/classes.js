@@ -57,6 +57,8 @@ function groupSlotsByLocalWeekday(slots, userTz) {
       type: slot.type,
       level: slot.level,
       status: slot.status,
+      // Live now: when the trainer started it (trial join minutes).
+      startedAtUtc: require("../../../helper/trialJoinWindow").liveStartIso(slot),
       description: slot.description,
       trainerLink: slot.trainerLink,
       trainer: slot.User,
@@ -65,6 +67,16 @@ function groupSlotsByLocalWeekday(slots, userTz) {
   return Object.values(buckets)
     .sort((a, b) => a._orderIdx - b._orderIdx)
     .map(({ _orderIdx, ...rest }) => rest);
+}
+
+/** No plan and no running trial: the Zoom room is never sent (helper/classAccess.js). */
+async function hideRooms(days, req) {
+  const access = require("../../../helper/classAccess");
+  const any = days.some((d) => d.slots.some((s) => s.trainerLink));
+  if (any && (await access.linkLocked(req.user && req.user.id))) {
+    for (const d of days) for (const s of d.slots) if (s.trainerLink) s.trainerLink = access.LOCKED;
+  }
+  return days;
 }
 
 // Build a slot's display payload converted to the user's timezone.
@@ -396,7 +408,8 @@ async function update_slot_status(req, res) {
     const now = new Date();
     slot.status = status;
     if (req.user && req.user.id) slot.completed_by = req.user.id;
-    slot.status_changed_at = now;
+    // Tapping Start again keeps the first start (trial join minutes count from it).
+    if (status !== prevStatus || !slot.status_changed_at) slot.status_changed_at = now;
     await slot.save();
 
     // Class diary (analytics add-on, never blocks): one row per class per day.
@@ -664,7 +677,12 @@ async function slotStatus(req, res) {
     if (!slot) {
       return res.json(ApiResponse("0", "Slot not found", {}));
     }
-    return res.json(ApiResponse("1", "Slot status", { slot }));
+    const out = slot.get({ plain: true });
+    if (out.trainerLink) {
+      const access = require("../../../helper/classAccess");
+      if (await access.linkLocked(req.user && req.user.id)) out.trainerLink = access.LOCKED;
+    }
+    return res.json(ApiResponse("1", "Slot status", { slot: out }));
   } catch (err) {
     console.error("AdminController.slotStatus:", err);
     return res
@@ -941,7 +959,7 @@ async function workout_plan_details(req, res) {
       });
 
       return res.json(ApiResponse("1", "Regular slots", {
-        trainerSlots: groupSlotsByLocalWeekday(slots, userTz),
+        trainerSlots: await hideRooms(groupSlotsByLocalWeekday(slots, userTz), req),
         plan: null
       }));
     }
@@ -1022,7 +1040,7 @@ async function workout_plan_details(req, res) {
     }
 
     return res.json(ApiResponse("1", "Details", {
-      trainerSlots: groupSlotsByLocalWeekday(slots, userTz),
+      trainerSlots: await hideRooms(groupSlotsByLocalWeekday(slots, userTz), req),
       plan: plan
     }));
   } catch (err) {

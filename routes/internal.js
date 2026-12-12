@@ -31,10 +31,85 @@ router.post("/crm/support-tickets/:id/reply", verifyCrmSigned, asyncMiddleware(t
 // GET  /internal/crm/plans
 // POST /internal/crm/magic-links   { PlanId, PriceDurationId, phone, crmLeadId, ..., partner_user_id? }
 router.get("/crm/plans", verifyCrmSigned, asyncMiddleware(require("../controllers/Admin/AdminController").get_plans_admin));
+
+// Class schedule for Fiza (Dec 2026): the live class slots, so the CRM never
+// keeps its own copy of the times. Same signed pattern as /crm/plans.
+// GET /internal/crm/class-slots → [{ start, end, type, level, trainer, days }]
+// start/end in Pakistan time ("08:00 AM"); days = weekday names. Deleted
+// slots (paranoid) and slots without a trainer are left out. No links.
+// trainer = her first name only (admin portal); no phone, email or link.
+router.get("/crm/class-slots", verifyCrmSigned, asyncMiddleware(async (req, res) => {
+  const moment = require("moment-timezone");
+  const { Slot, Time, User } = require("../models");
+  const trainerName = (u) => {
+    if (!u || String(u.userType || "").toLowerCase() !== "trainer") return null;
+    const n = String(u.firstName || "").trim().split(/\s+/)[0];
+    if (!/^\p{L}{2,20}$/u.test(n) || /^(test|demo|trainer|admin|user)/i.test(n)) return null;
+    return n.charAt(0).toUpperCase() + n.slice(1).toLowerCase();
+  };
+  const rows = await Slot.findAll({
+    where: { trainerId: { [require("sequelize").Op.ne]: null } },
+    attributes: ["id", "start", "end", "type", "level"],
+    include: [{ model: Time, attributes: ["day"] }, { model: User, attributes: ["firstName", "userType"] }],
+  });
+  const toPkt = (s) => {
+    const t = String(s || "").trim();
+    let m = t.match(/^(\d{1,2}):(\d{2})$/);            // canonical UTC HH:mm
+    if (m) return moment.utc().startOf("day").hour(+m[1]).minute(+m[2]).tz("Asia/Karachi");
+    m = t.match(/^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$/); // legacy, already PKT
+    if (m) return moment.tz(`2000-01-01 ${t.toUpperCase()}`, "YYYY-MM-DD hh:mm A", "Asia/Karachi");
+    return null;
+  };
+  const groups = new Map();
+  for (const r of rows) {
+    const st = toPkt(r.start), en = toPkt(r.end);
+    if (!st) continue;
+    const trainer = trainerName(r.User);
+    const key = [st.format("HH:mm"), r.type || "", r.level || "", trainer || ""].join("|");
+    if (!groups.has(key)) groups.set(key, {
+      sort: st.format("HH:mm"), start: st.format("hh:mm A"), end: en ? en.format("hh:mm A") : null,
+      type: r.type || null, level: r.level || null, trainer, days: new Set(),
+    });
+    const day = r.Time && r.Time.day;
+    if (day) groups.get(key).days.add(String(day).trim());
+  }
+  const out = [...groups.values()].sort((a, b) => a.sort.localeCompare(b.sort))
+    .map(({ sort, days, ...g }) => ({ ...g, days: [...days] }));
+  res.json({ status: "1", data: out });
+}));
 router.post("/crm/magic-links", verifyCrmSigned, asyncMiddleware(require("../controllers/FrontSite/magicLinkController").createLink));
 // POST /internal/crm/payment-slips  { token, image_base64, mime?, app_user_id? }
 // She sent the slip on WhatsApp: check it against the rep's payment request.
 router.post("/crm/payment-slips", verifyCrmSigned, asyncMiddleware(require("../controllers/FrontSite/magicLinkController").redeemFromCrm));
+// POST /internal/crm/payment-email  { token, email } — her email, sent after the slip.
+router.post("/crm/payment-email", verifyCrmSigned, asyncMiddleware(require("../controllers/FrontSite/magicLinkController").emailFromCrm));
+// GET /internal/crm/payment-accounts — Fit Her's active payment accounts (Dec 2026).
+// The ONE list: the CRM, Fiza, rep messages and the offer page all read this,
+// and the AI slip check matches slips against the same rows.
+// Campaign offers (Dec 2026): made ONLY in the CRM; this backend stores them,
+// shows them on /offer/<key> and checks every discounted payment link.
+{
+  const co = require("../controllers/FrontSite/campaignOfferController");
+  router.post("/crm/offers/preview", verifyCrmSigned, asyncMiddleware(co.preview));
+  router.post("/crm/offers/price", verifyCrmSigned, asyncMiddleware(co.price));
+  router.get("/crm/offers", verifyCrmSigned, asyncMiddleware(co.list));
+  router.get("/crm/offers/:key/config", verifyCrmSigned, asyncMiddleware(co.getConfig));
+  router.put("/crm/offers/:key", verifyCrmSigned, asyncMiddleware(co.save));
+  router.get("/crm/offers/:key", verifyCrmSigned, asyncMiddleware(co.getOne));
+  router.post("/crm/offers/:key/end", verifyCrmSigned, asyncMiddleware(co.end));
+}
+// Trial gift (Dec 2026): percent + on/off, set in the CRM. helper/trialGift.js
+router.get("/crm/trial-gift", verifyCrmSigned, asyncMiddleware(async (req, res) => {
+  res.json(require("../helper/ApiResponse")("1", "Trial gift", await require("../helper/trialGift").setting()));
+}));
+router.put("/crm/trial-gift", verifyCrmSigned, asyncMiddleware(async (req, res) => {
+  const R = require("../helper/ApiResponse");
+  try {
+    res.json(R("1", "Trial gift saved", await require("../helper/trialGift").saveSetting(req.body || {})));
+  } catch (e) { res.json(R("0", e.message, {})); }
+}));
+
+router.get("/crm/payment-accounts", verifyCrmSigned, asyncMiddleware(require("../controllers/Admin/paymentAccountController").listActive));
 
 // GET /internal/crm/customers — every customer account (id, phone, email,
 // signed-up date), for the CRM's duplicate / missing-lead report (signed).
@@ -199,7 +274,7 @@ router.post("/crm/subscription-lookup", verifyCrmSigned, asyncMiddleware(async (
   const R = require("../helper/ApiResponse");
   const { Op, fn, col, where: sqWhere } = require("sequelize");
   const { User, UserPlan, Plan } = require("../models");
-  const { stateFor, extrasFor } = require("../helper/subscriptionState");
+  const { stateFor, extrasFor, realTrials } = require("../helper/subscriptionState");
 
   const contacts = Array.isArray(req.body?.contacts) ? req.body.contacts.slice(0, 200) : [];
   if (!contacts.length) return res.json(R("0", "contacts required", {}));
@@ -219,7 +294,7 @@ router.post("/crm/subscription-lookup", verifyCrmSigned, asyncMiddleware(async (
     raw: true,
   });
   const ids = users.map((u) => u.id);
-  const plans = ids.length
+  let plans = ids.length
     ? await UserPlan.findAll({
         where: { userId: { [Op.in]: ids } },
         attributes: ["id", "userId", "PlanId", "isTrial", "status", "planStatus", "expireDate", "frozenAt", "cancelledAt", "buyingDate"],
@@ -232,6 +307,7 @@ router.post("/crm/subscription-lookup", verifyCrmSigned, asyncMiddleware(async (
       .map((p) => [p.id, p.title])
   );
   const now = new Date();
+  plans = await realTrials(ids, plans);
   const extras = await extrasFor(ids, plans, now);
   const enriched = users.map((u) => {
     const st = stateFor(plans.filter((p) => p.userId === u.id), titles, now);

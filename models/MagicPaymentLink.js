@@ -15,6 +15,8 @@ module.exports = (sequelize, DataTypes) => {
     paidAmount:         { type: DataTypes.INTEGER, allowNull: false },
     discountAmount:     { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     discountReason:     { type: DataTypes.STRING(120), allowNull: true },
+    // Dec 2026: the campaign offer this price came from (CampaignOffers.key).
+    offerKey:           { type: DataTypes.STRING(60), allowNull: true },
     createdByRepId:     { type: DataTypes.INTEGER, allowNull: true },
     payerName:          { type: DataTypes.STRING(120), allowNull: true },
     payerRelationship:  { type: DataTypes.STRING(40), allowNull: true },

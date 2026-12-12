@@ -26,9 +26,19 @@ async function ensureSeed() {
   return true;
 }
 
-async function listActive() {
+/**
+ * Active accounts. With a country ("AE"): that country's accounts, or
+ * Pakistan's when it has none. Without one: every active account (the slip
+ * check matches a slip against all of them).
+ */
+async function listActive(country) {
   const { PaymentAccount } = M();
-  return PaymentAccount.findAll({ where: { active: true }, order: [["sortOrder", "ASC"], ["id", "ASC"]] });
+  const order = [["sortOrder", "ASC"], ["id", "ASC"]];
+  const all = await PaymentAccount.findAll({ where: { active: true }, order });
+  const cc = String(country || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) return all;
+  const own = all.filter((a) => String(a.countryCode || "PK").toUpperCase() === cc);
+  return own.length ? own : all.filter((a) => String(a.countryCode || "PK").toUpperCase() === "PK");
 }
 
 const digitsOnly = (s) => String(s || "").replace(/\D/g, "");

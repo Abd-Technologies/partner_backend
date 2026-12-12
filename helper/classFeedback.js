@@ -25,7 +25,7 @@ const { ClassFeedback, ClassPresence, Slot, User } = require("../models");
 const { parseEndAsUtc } = require("./timeFormats");
 
 const PKT = "Asia/Karachi";
-const MIN_SECONDS = require("./trialAttendance").minTrialAttendanceSeconds(); // 5 min (one rule)
+const MIN_SECONDS = 5 * 60; // "left early" is asked from 5 minutes in
 const ASK_WINDOW_HOURS = 24;
 const RATED_COOLDOWN_DAYS = 3;
 const SKIP_PAUSE_DAYS = 7;
@@ -117,7 +117,11 @@ async function recentClasses(userId) {
       groups.set(key, { slot: p.slot, classDate: dayPkt.format("YYYY-MM-DD"), startUtc, endUtc, seconds: 0, open: false });
     }
     const g = groups.get(key);
-    if (p.leftAt) {
+    if (p.source === "zoom_live" && moment.utc().diff(moment.utc(p.lastSeenAt), "seconds") < 120) {
+      // Still inside the class: don't ask yet.
+      g.open = true;
+      g.seconds += Number(p.durationSeconds) || 0;
+    } else if (p.leftAt) {
       g.seconds += Number(p.durationSeconds) || 0;
     } else {
       g.open = true;

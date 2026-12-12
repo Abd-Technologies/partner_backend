@@ -25,6 +25,7 @@ const MAX_ATTEMPTS = 30;
 const CLAIM_MS = 2 * 60 * 1000; // a send in progress holds the row this long
 
 const enabled = () => !!process.env.CRM_WEBHOOK_URL;
+const LINK_EVENTS = new Set(["payment_link_update"]);
 
 function nextDelayMs(attempts) {
   const min = RETRY_MIN[attempts - 1];
@@ -35,7 +36,10 @@ function nextDelayMs(attempts) {
 async function emit(eventType, payload, externalEventId) {
   try {
     if (!enabled()) return null;
-    if (!payload || payload.app_user_id == null || !externalEventId) {
+    // Dec 2026: a payment made on her pay link may come before she has an
+    // app account; those events name her by the link (token / CRM lead id).
+    const byLink = LINK_EVENTS.has(eventType) && payload && (payload.token || payload.crm_lead_id);
+    if (!payload || (payload.app_user_id == null && !byLink) || !externalEventId) {
       console.error(`[crmEvents] ${eventType}: missing app_user_id or event id, not queued`);
       return null;
     }

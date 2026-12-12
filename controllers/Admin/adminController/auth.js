@@ -29,18 +29,7 @@ async function sendOtp(req, res) {
     let user = await User.findOne({ where: { email: email }, attributes: ["id", "email"] });
     if (user) {
       let OTP = await otpStore.issue(email);
-      transporter.sendMail(
-        {
-          from: process.env.EMAIL_USERNAME, // sender address
-          to: email, // list of receivers
-          subject: `Your OTP for The fither is ${OTP}`, // Subject line
-          text: `Your OTP for The fither is ${OTP}`, // plain text body
-        },
-        function (error, info) {
-          console.log(error);
-          console.log(info);
-        }
-      );
+      require("../../../helper/mailer").otp(email, OTP); // not awaited: same answer time for every email
     }
     return res.json(ApiResponse("1", otpStore.GENERIC_SENT, {}));
   } catch (error) {
@@ -267,11 +256,26 @@ async function login(req, res) {
 async function socialLogin(req, res) {
   const { email, deviceToken, userType, timeZone } = req.body;
 
-  try {
-    const user = await User.findOne({
-      where: { email: email, userType: userType },
-    }); const adminData = await User.findOne({ where: { userType: "Admin" } });
+  // Dec 2026 security: clients only. This login does not check Google's or
+  // Apple's proof yet, so admin and staff accounts must use their password.
+  if (typeof email !== "string" || !email.trim() || String(userType).trim().toLowerCase() !== "user") {
+    return res.json(ApiResponse("0", "Please log in with your email and password.", {}));
+  }
 
+  try {
+    let user = await User.findOne({
+      where: { email: email, userType: userType },
+    });
+    // She paid on the payment page with this email: make her account now.
+    if (!user) {
+      user = await require("../../../helper/paidSignup").createFor(email, { timeZone, name: req.body.name, method: req.body.signupMethod })
+        .catch((e) => { console.error("[paidSignup]", e.message); return null; });
+    }
+    const adminData = await User.findOne({ where: { userType: "Admin" } });
+
+    if (user && String(user.userType).trim().toLowerCase() !== "user") {
+      return res.json(ApiResponse("0", "Please log in with your email and password.", {}));
+    }
     if (user) {
       const accessToken = issueToken(user);
 

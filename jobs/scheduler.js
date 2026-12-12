@@ -19,6 +19,7 @@ const {
   sendLifecycleNudges,
   sendWeeklyCheckinReminders,
   sendLunaDailyNudges,
+  sendPeriodLateNudges,
 } = require('../helper/notifications');
 
 
@@ -609,6 +610,44 @@ cron.schedule(
   { timezone: CRON_TZ }
 );
 
+// Renewal pushes (Dec 2026), every hour at :05 so each woman gets them in
+// HER time: "ends tomorrow" 7 PM the evening before, "ends tonight" 10 AM on
+// her last day, results recap 10 AM-8 PM (helper/renewalReminders.js,
+// helper/renewalRecap.js). Each goes once. Renewal emails stay at 10:05 PKT.
+cron.schedule(
+  "5 * * * *",
+  async () => {
+    try {
+      const n = await require("../helper/renewalReminders").sendRenewalReminders();
+      if (n) console.log(`[renewal-reminders] sent ${n}`);
+    } catch (error) {
+      console.error("[cron] renewal reminders failed:", error);
+    }
+    // "Your results" recap, 3-6 days before the end (helper/renewalRecap.js).
+    try {
+      const n = await require("../helper/renewalRecap").sendRenewalRecaps();
+      if (n) console.log(`[renewal-recap] sent ${n}`);
+    } catch (error) {
+      console.error("[cron] renewal recap failed:", error);
+    }
+  },
+  { timezone: CRON_TZ }
+);
+
+// Renewal emails at 10:05 PKT daily (Pakistan days, once each).
+cron.schedule(
+  "5 10 * * *",
+  async () => {
+    try {
+      const n = await require("../helper/renewalReminders").sendRenewalEmails();
+      if (n) console.log(`[renewal-emails] sent ${n}`);
+    } catch (error) {
+      console.error("[cron] renewal emails failed:", error);
+    }
+  },
+  { timezone: CRON_TZ }
+);
+
 // Downloaded-user nudge at 09:00 PKT daily.
 // Targets users who signed up but never started a trial (usedFreeTrial=false).
 // Day-based message sequence: day 2-6 / 7-13 / 14-20 / 21-30 — stops after day 30.
@@ -625,16 +664,18 @@ cron.schedule(
   { timezone: CRON_TZ }
 );
 
-// Trial-churned nudge at 09:05 PKT daily.
-// Targets users who used their free trial but never bought a paid plan.
-// 5-minute offset ensures both segments log cleanly without overlapping I/O.
+// Trial ended, not bought — ONE ladder, 1 PM HER time (hourly job, Dec 2026; was 09:05 PKT) (Dec 2026,
+// helper/notifications/trialEnded.js): day 2-4 "what stopped you?" (opens
+// Luna chat), day 7-10 what a plan adds, day 14-17 gift / one month, day
+// 30-35 last one. Replaces sendTrialChurnedNudges (09:05) and
+// sendTrialJourneyChurnedNudges (09:15), both switched off.
 cron.schedule(
-  '5 9 * * *',
+  '5 * * * *',
   async () => {
     try {
-      await sendTrialChurnedNudges();
+      await require('../helper/notifications').sendTrialEndedNudges();
     } catch (error) {
-      console.error('[cron] trial-churned nudge failed:', error);
+      console.error('[cron] trial-ended nudge failed:', error);
     }
   },
   { timezone: CRON_TZ }
@@ -659,23 +700,29 @@ cron.schedule(
   { timezone: CRON_TZ }
 );
 
-// TrialJourney nudge at 09:10 PKT daily.
-// Targets users who started the 3-day TrialJourney flow (trialController.js)
-// but are stuck at a state transition (haven't booked the next day or converted).
-// State-machine based: each segment fires only when the journey has been
-// idle long enough (minStaleDays) and respects a per-type cooldown.
-// 5-minute offset from trialChurned (09:05) to keep DB I/O clean.
+// Win-back after grace (Dec 2026): 4 steps (day 11-14, 15-30, 31-45, 46-90
+// after the plan ended), each at 10 AM HER time. Hourly; each step once.
 cron.schedule(
-  '10 9 * * *',
+  '35 * * * *',
   async () => {
     try {
-      await sendTrialJourneyNudges();
+      const n = await require('../helper/notifications/lifecycle').sendPostPackageChurnNudges();
+      if (n) console.log(`[win-back] sent ${n}`);
     } catch (error) {
-      console.error('[cron] trial-journey nudge failed:', error);
+      console.error('[cron] win-back failed:', error);
     }
   },
   { timezone: CRON_TZ }
 );
+
+// TrialJourney nudge at 09:10 PKT daily: SWITCHED OFF (Dec 2026, founder).
+// It pushed every trial day ("Your first class is waiting", "2 of 3 classes
+// done" ...) on top of the trial moments (helper/trialMoments.js), used up
+// her one marketing push a day, and so pushed the trial moment of that day
+// (even the last-day gift) to the next morning. The trial moments are now
+// the only trial ladder. Code kept in helper/notifications/trialJourney.js;
+// to bring it back, restore this cron:
+//   cron.schedule('10 9 * * *', () => sendTrialJourneyNudges(), { timezone: CRON_TZ });
 
 // Luna daily (Nov 2026): 8 PM in each woman's own time zone, paid + live
 // trial, "log today's insights". Every 5 min; once a day per woman.
@@ -691,23 +738,9 @@ cron.schedule(
   { timezone: CRON_TZ }
 );
 
-// TrialJourneyChurned nudge at 09:15 PKT daily.
-// Targets users who completed all 3 trial days (day3AttendedAt set) but never
-// converted to a paid plan. Highest-intent segment — attended 3 classes, didn't buy.
-// trialJourney.js covers them for the first 14 days (trialJourneyConvert segment).
-// This channel picks up from day 15 onward with a 4-bucket re-engagement sequence.
-// 5-minute offset from trialJourney (09:10) to keep DB I/O clean.
-cron.schedule(
-  '15 9 * * *',
-  async () => {
-    try {
-      await sendTrialJourneyChurnedNudges();
-    } catch (error) {
-      console.error('[cron] trial-journey-churned nudge failed:', error);
-    }
-  },
-  { timezone: CRON_TZ }
-);
+// TrialJourneyChurned nudge at 09:15 PKT: SWITCHED OFF (Dec 2026). The one
+// trial-ended ladder at 09:05 (helper/notifications/trialEnded.js) covers
+// these women. Code kept in helper/notifications/trialJourneyChurned.js.
 
 // Weekly check-in reminder — Sunday 19:00 PKT.
 // Nudges active users (status=true) who haven't submitted a WeeklyCheckin
@@ -721,6 +754,20 @@ cron.schedule(
       await sendWeeklyCheckinReminders();
     } catch (error) {
       console.error('[cron] weekly-checkin failed:', error);
+    }
+  },
+  { timezone: CRON_TZ }
+);
+
+// Period late — daily 10:00 PKT (Dec 2026). One gentle push on the 3rd
+// day past her cycle length, at most once per cycle.
+cron.schedule(
+  '0 10 * * *',
+  async () => {
+    try {
+      await sendPeriodLateNudges();
+    } catch (error) {
+      console.error('[cron] period-late failed:', error);
     }
   },
   { timezone: CRON_TZ }

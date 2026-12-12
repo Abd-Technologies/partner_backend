@@ -36,6 +36,7 @@ const PKT = 'Asia/Karachi';
 const SLOT_FORMAT = 'hh:mm A';
 const CONFIG = path.join(__dirname, '..', 'config', 'offers.json');
 const CACHE_MS = 60 * 1000;
+const PRICES_CACHE_MS = 10 * 1000; // packages switched off in admin disappear within 10 s
 const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 // ── Offer config ────────────────────────────────────────────────
@@ -52,8 +53,22 @@ function readConfig() {
   return _cfg.data || {};
 }
 
-/** The offer for a key, or null. `ended` = its timer has run out. */
-function loadOffer(key) {
+/**
+ * The offer for a key, or null. `ended` = its timer has run out.
+ * Dec 2026: the CampaignOffers table (set by the CRM) first; config/offers.json
+ * only for keys that aren't in the table. Not started yet or switched off → null.
+ */
+async function loadOffer(key) {
+  try {
+    const fromDb = await require('./campaignOffers').get(key);
+    if (fromDb) return fromDb.inactive || fromDb.notStarted ? null : fromDb;
+  } catch (e) {
+    console.error('[offer] table read failed, using offers.json:', e.message);
+  }
+  return loadOfferFromJson(key);
+}
+
+function loadOfferFromJson(key) {
   const k = String(key || '').toLowerCase();
   if (!/^[a-z0-9_-]{1,60}$/.test(k) || k.startsWith('_')) return null;
   const o = readConfig()[k];
@@ -77,12 +92,21 @@ const daysOf = (d) => toInt(String(d || '').match(/\d+/)?.[0]) || 0;
 
 /** Offer price for a package: fixed number or "25%" off the app price. */
 function offerPriceFor(offer, months, listPrice) {
-  const raw = offer.offers ? offer.offers[String(months)] : undefined;
+  let raw = offer.offers ? offer.offers[String(months)] : undefined;
+  // Dec 2026: one percent for every length (CRM "20% off"); a fixed price
+  // or percent for a length still wins.
+  if (raw == null && Number(offer.discountPct) > 0) raw = `${Number(offer.discountPct)}%`;
   if (raw == null || listPrice == null) return null;
   if (typeof raw === 'string' && /%\s*$/.test(raw)) {
     const pct = parseFloat(raw);
     if (!(pct > 0 && pct < 100)) return null;
-    return Math.round((listPrice * (1 - pct / 100)) / 10) * 10;
+    // Trial gift: the same rounding as the prices saved for her.
+    if (offer.gift) return require('./trialOffer').roundPrice(listPrice * (1 - pct / 100));
+    // Rounding to 100 is fine for Rs 6,000 but turned AED 120 into 100 and
+    // $32 into 0: small prices round to 10 or 1.
+    const most = listPrice >= 2000 ? 500 : listPrice >= 200 ? 10 : 1;
+    const step = Math.min(Number(offer.roundTo) > 0 ? Number(offer.roundTo) : 10, most);
+    return Math.max(1, Math.round((listPrice * (1 - pct / 100)) / step) * step);
   }
   const n = toInt(raw);
   return n && n > 0 ? n : null;
@@ -90,13 +114,13 @@ function offerPriceFor(offer, months, listPrice) {
 
 let _pricesCache = { t: 0, rows: null };
 async function livePrices() {
-  if (_pricesCache.rows && Date.now() - _pricesCache.t < CACHE_MS) return _pricesCache.rows;
+  if (_pricesCache.rows && Date.now() - _pricesCache.t < PRICES_CACHE_MS) return _pricesCache.rows;
   const rows = await Price.findAll({
     attributes: ['id', 'priceAmount', 'durationId', 'planId'],
     include: [
       { model: PriceDurations, as: 'priceDuration', attributes: ['id', 'duration'] },
       { model: Countries, as: 'country', attributes: ['id', 'name', 'code', 'currency'] },
-      { model: Plan, as: 'plan', attributes: ['id', 'title', 'shortDescription', 'status'] },
+      { model: Plan, as: 'plan', attributes: ['id', 'title', 'shortDescription', 'status', 'showInApp'] },
     ],
   });
   _pricesCache = { t: Date.now(), rows };
@@ -187,7 +211,7 @@ function staticProof(offer) {
  * and if that read fails the line is simply left out (never invented).
  */
 async function proof(offer) {
-  const typed = isStatic(offer) ? staticProof(offer) : null;
+  const typed = isStaticProof(offer) ? staticProof(offer) : null;
   if (typed && typed.womenThisWeek != null && typed.ratingAvg != null) return typed;
   let live = { womenThisWeek: null, ratingAvg: null, ratingCount: null, membersJoined: null, results: [] };
   try {
@@ -206,7 +230,13 @@ async function proof(offer) {
   };
 }
 
+// Dec 2026: each part is static on its own. Prices are static only while
+// static.plans is typed (remove it -> the app's live prices, the same ones
+// payment links are checked against). Timetable / trainers and the proof
+// numbers stay typed while static.classes / static.stats are there.
 const isStatic = (offer) => !!(offer && offer.static && Array.isArray(offer.static.plans) && offer.static.plans.length);
+const isStaticTimetable = (offer) => !!(offer && offer.static && Array.isArray(offer.static.classes) && offer.static.classes.length);
+const isStaticProof = (offer) => !!(offer && offer.static && offer.static.stats);
 
 /**
  * [{ planId, title, description, currency, packages: [{ months, label,
@@ -220,17 +250,19 @@ async function offerPackages(offer) {
   const want = String(offer.country || 'Pakistan').toLowerCase();
   const onlyPlans = Array.isArray(offer.planIds) && offer.planIds.length ? offer.planIds.map(Number) : null;
   const lengths = new Set(Object.keys(offer.offers || {}).map(String));
+  const everyLength = Number(offer.discountPct) > 0 || offer.allLengths === true; // "20% off" / a plain price page covers all lengths
   const byPlan = new Map();
 
   for (const r of rows) {
     const plan = r.plan, c = r.country, d = r.priceDuration;
     if (!plan || !c || !d) continue;
     if (plan.status === false || plan.status === 0) continue;
+    if (plan.showInApp === false || plan.showInApp === 0) continue; // admin "Show in app" off
     if (onlyPlans && !onlyPlans.includes(Number(plan.id))) continue;
-    if (![c.name, c.code].some((x) => String(x || '').toLowerCase() === want)) continue;
+    if (!require('./sameCountry').isCountry(c, want)) continue;
     const days = daysOf(d.duration);
     const months = Math.round(days / 30);
-    if (!months || !lengths.has(String(months))) continue;
+    if (!months || (!everyLength && !lengths.has(String(months)))) continue;
     const listPrice = toInt(r.priceAmount);
     if (!listPrice) continue;
 
@@ -281,7 +313,7 @@ let _ttCache = { t: 0, data: null };
  *   perDay: max classes on one day, total: distinct times }
  */
 async function classTimetable(offer) {
-  if (isStatic(offer)) return staticTimetable(offer);
+  if (isStaticTimetable(offer)) return staticTimetable(offer);
   if (_ttCache.data && Date.now() - _ttCache.t < CACHE_MS) return _ttCache.data;
   const slots = await Slot.findAll({
     where: { trainerId: { [Op.ne]: null } },
@@ -392,4 +424,4 @@ function daysLabel(days) {
   return idx.map(short).join(', ');
 }
 
-module.exports = { loadOffer, offerPackages, classTimetable, daysLabel, offerPriceFor, proof, nextClass, fileUrl, isStatic };
+module.exports = { loadOffer, livePrices, offerPackages, classTimetable, daysLabel, offerPriceFor, proof, nextClass, fileUrl, isStatic };

@@ -19,6 +19,7 @@ const {
 } = require('../../helper/offerData');
 const { LOGO_ON_DARK, LOGO_ON_LIGHT } = require('../../helper/offerAssets');
 const { wheelCss, introHtml, wheelScript } = require('../../helper/offerWheel');
+const PAY = require('../../helper/offerPaySheet');
 
 const PUBLIC_BASE = (process.env.PUBLIC_BASE_URL || 'https://backend.thefither.com').replace(/\/+$/, '');
 const ICON_PATHS = {
@@ -68,9 +69,17 @@ function notFoundPage(res) {
 <p>It may have been typed wrong. Message us on WhatsApp and we'll share the current plans.</p></div></body></html>`);
 }
 
-async function offerPage(req, res) {
-  const offer = loadOffer(req.params.key);
+async function offerPage(req, res, injected = null) {
+  // Dec 2026: ?t=<payment ticket> → her personal pay page (payPageController).
+  if (!injected && req.query && req.query.t && /^[A-Za-z0-9_-]{6,64}$/.test(String(req.query.t))) {
+    const n = req.query.n ? `?n=${encodeURIComponent(String(req.query.n))}` : '';
+    return res.redirect(302, `/pay/${encodeURIComponent(String(req.query.t))}${n}`);
+  }
+  const offer = injected ? injected.offer : await loadOffer(req.params.key);
   if (!offer) return notFoundPage(res);
+  // Personal payment ticket (only via /pay/<token>): her package, her price,
+  // the accounts, and the Pay sheet instead of "Book on WhatsApp".
+  const ticket = injected ? injected.ticket : null;
 
   let plans = [];
   let tt = { classes: [], trainers: [], total: 0, perDay: 0 };
@@ -120,8 +129,12 @@ async function offerPage(req, res) {
   const page = {
     plans: plans.map((p) => ({
       id: p.planId, title: p.title, currency: p.currency,
-      packages: p.packages.map((x) => ({ m: x.months, label: x.label, list: x.listPrice, offer: x.offerPrice, pay: x.pay, save: x.save, pct: x.savePct, pm: x.perMonth })),
+      packages: p.packages.map((x) => ({ m: x.months, d: x.priceDurationId, label: x.label, list: x.listPrice, offer: x.offerPrice, pay: x.pay, save: x.save, pct: x.savePct, pm: x.perMonth })),
     })),
+    ticket: ticket || null,
+    accounts: ticket ? (injected.accounts || []) : [],
+    online: ticket ? !!injected.online : false,
+    store: ticket ? (injected.store || {}) : {},
     highlight,
     endsAt: offer.endsAt ? offer.endsAt.toISOString() : null,
     ended,
@@ -371,6 +384,7 @@ main{padding-bottom:120px}
 .ghostb{display:block;width:100%;margin-top:10px;border:0;background:none;font:inherit;font-size:13.5px;font-weight:600;color:var(--muted);padding:10px;cursor:pointer;min-height:44px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.was path{stroke-dashoffset:0}.tick circle,.tick path{stroke-dashoffset:0}}
 ${wheelCss}
+${ticket ? PAY.css : ''}
 </style>
 </head>
 <body>
@@ -412,7 +426,7 @@ ${introHtml(LOGO_ON_LIGHT)}
           <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm0 18.2a8.2 8.2 0 0 1-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2Zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8s-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.4.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.8 12 12 0 0 0 4.6 4c1.7.7 2.4.8 3.2.7a2.8 2.8 0 0 0 1.9-1.3 2.3 2.3 0 0 0 .2-1.3c-.1-.1-.3-.2-.5-.3Z"/></svg>
           <span id="ctaText">Book my slot</span>
         </a>
-        <p class="fine">Opens WhatsApp with your package written in. We reply with your payment details.</p>
+        <p class="fine">${ticket ? 'Pay by bank or wallet transfer, or online. Your plan starts in the Fit Her app.' : 'Opens WhatsApp with your package written in. We reply with your payment details.'}</p>
       </div>
     </div>
   </div>
@@ -461,7 +475,9 @@ ${introHtml(LOGO_ON_LIGHT)}
     <h2 class="sec" id="how">How to join</h2>
     <ol class="steps">
       <li><span><b>Pick your package</b><small>Choose the length that suits you.</small></span></li>
-      <li><span><b>Tap Claim on WhatsApp</b><small>Your package is already written. Our team replies with your secure payment link.</small></span></li>
+      ${ticket
+        ? '<li><span><b>Pay here</b><small>Transfer and upload the screenshot, or pay online.</small></span></li>'
+        : '<li><span><b>Tap Claim on WhatsApp</b><small>Your package is already written. Our team replies with your secure payment link.</small></span></li>'}
       <li><span><b>Pay and start</b><small>We set up your diet plan and you join your first live class.</small></span></li>
     </ol>
   </section>
@@ -490,6 +506,7 @@ ${introHtml(LOGO_ON_LIGHT)}
   </div>
 </div>
 
+${ticket ? PAY.html : ''}
 <div class="bar" id="bar" aria-hidden="true">
   <div class="sum"><span id="barLen"></span><b id="barPrice"></b></div>
   <a class="cta" id="barCta" href="#" target="_blank" rel="noopener" tabindex="-1">Book my slot</a>
@@ -498,13 +515,17 @@ ${introHtml(LOGO_ON_LIGHT)}
 <script>
 (function(){
   var D=${safeJson(page)};
+  window.__fhD=D;
   var fmt=function(n,c){return (c||'PKR')+' '+Number(n||0).toLocaleString('en-US');};
   var plan=0, sel=null;
+  // Personal ticket: start on her plan + package.
+  if(D.ticket){ for(var ti=0;ti<D.plans.length;ti++){ if(Number(D.plans[ti].id)===Number(D.ticket.planId)) plan=ti; } }
   var $=function(id){return document.getElementById(id);};
   var strike='<svg viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true"><path d="M2 9 C 25 4, 55 11, 98 5"/></svg>';
 
   function pick(p){
     var pk=p.packages, h=null;
+    if(D.ticket&&Number(p.id)===Number(D.ticket.planId)){ for(var k=0;k<pk.length;k++){ if(Number(pk[k].d)===Number(D.ticket.priceDurationId)) return pk[k]; } }
     for(var i=0;i<pk.length;i++){ if(String(pk[i].m)===String(D.highlight)) h=pk[i]; }
     return h||pk[pk.length-1];
   }
@@ -541,6 +562,7 @@ ${introHtml(LOGO_ON_LIGHT)}
     var small=window.innerWidth<360;
     var txt=sel?('Book my slot \u00B7 '+fmt(sel.pay,p.currency)):'Ask us on WhatsApp';
     if(small&&sel) txt='Book \u00B7 '+fmt(sel.pay,p.currency);
+    if(D.ticket&&sel){ txt='Pay '+fmt(sel.pay,p.currency); url='#pay'; ['cta','cta2','barCta'].forEach(function(id){ var el=$(id); if(el) el.removeAttribute('target'); }); }
     $('ctaText').textContent=txt; $('cta').href=url; $('barCta').href=url;
     if($('cta2')){ $('cta2').href=url; $('cta2Text').textContent=txt; }
     $('barLen').textContent=sel?sel.label+(sel.offer!=null?', '+sel.pct+'% off':''):'';
@@ -564,7 +586,11 @@ ${introHtml(LOGO_ON_LIGHT)}
     done.hidden=false;
     try{ $('doneWa').focus({preventScroll:true}); }catch(e){}
   }
-  ['cta','cta2','barCta'].forEach(function(id){ var el=$(id); if(el) el.addEventListener('click',showDone); });
+  ['cta','cta2','barCta'].forEach(function(id){ var el=$(id); if(el) el.addEventListener('click',function(e){
+    if(D.ticket){ e.preventDefault(); if(window.fhPay) window.fhPay(D.plans[plan],sel); return; }
+    showDone();
+  }); });
+  if(D.ticket){ Array.prototype.forEach.call(document.querySelectorAll('[data-plan]'),function(o){ o.setAttribute('aria-pressed',+o.getAttribute('data-plan')===plan?'true':'false'); }); }
   if(done){
     $('doneBack').addEventListener('click',function(){ done.hidden=true; if(picker) picker.scrollIntoView({block:'center'}); });
     done.addEventListener('click',function(e){ if(e.target===done) done.hidden=true; });
@@ -595,7 +621,155 @@ ${introHtml(LOGO_ON_LIGHT)}
 })();
 </script>
 <script>${wheelScript}</script>
+${ticket ? `<script>${PAY.script}</script>` : ''}
 </body></html>`);
 }
 
-module.exports = { offerPage, firstName };
+/**
+ * GET /offer/:key/data  (public, no login, read-only, JSON)
+ *
+ * The same live packages and class timetable the /offer/:key page shows,
+ * for a separately hosted offer page (fither-offer-page). Optional ?n=<name>.
+ */
+async function offerData(req, res) {
+  const asked = String(req.params.key || '');
+  const offer = await currentOffer(asked);
+  return sendData(req, res, offer, {
+    payHere: canPayHere(offer),
+    online: await require('./payPageController').onlineOn(),
+    offerGone: asked !== '_latest' && offer.key !== asked.toLowerCase(), // the offer she came for is over
+  });
+}
+
+/**
+ * What to sell her now: the offer she came for while it runs, else the newest
+ * one open to everyone, else our normal prices. Nobody finds a closed door.
+ */
+async function currentOffer(key) {
+  const own = key && key !== '_latest' ? await loadOffer(key) : null;
+  if (own && !own.ended) return own;
+  const latest = await latestKey();
+  const open = latest ? await loadOffer(latest) : null;
+  if (open && !open.ended) return open;
+  return { key: '_latest', plain: true, title: 'Choose your Fit Her plan', allLengths: true, offers: {}, country: 'Pakistan', endsAt: null, ended: false };
+}
+
+/** Anyone with the page may buy here: normal prices, or a running offer open to everyone. */
+const canPayHere = (offer) => !!(offer && offer.plain) || !!(offer && offer.inDb && offer.scope === 'everyone' && !offer.ended && !offer.notStarted && !offer.inactive);
+
+/** The page's data for an offer; `extra` adds her payment ticket (payPageController). */
+async function sendData(req, res, offer, extra = {}) {
+  res.set('Cache-Control', 'no-store');
+
+  // Always live: packages from Plans/Prices (respecting "Show in app") and
+  // classes from Slots. Packages/classes typed into the offer ("static") are
+  // ignored here; the offer still supplies its prices, timer and WhatsApp.
+  const live = { ...offer, static: { ...(offer.static || {}), plans: [], classes: [], stats: undefined } };
+  let plans = [];
+  let tt = { classes: [], trainers: [], total: 0, perDay: 0 };
+  let pr = { womenThisWeek: null, ratingAvg: null, ratingCount: null, membersJoined: null };
+  try {
+    [plans, tt, pr] = await Promise.all([
+      offerPackages(live),
+      classTimetable(live).catch((e) => { console.error('[offer data] timetable:', e.message); return tt; }),
+      // Real numbers only (database); typed-in stats are not used here.
+      proof(live).catch((e) => { console.error('[offer data] proof:', e.message); return pr; }),
+    ]);
+  } catch (e) {
+    console.error('[offer data] packages:', e.message);
+  }
+  const next = nextClass(tt.classes);
+
+  return res.json({
+    status: '1',
+    message: 'ok',
+    data: {
+      key: offer.key,
+      name: firstName(req.query.n),
+      offerName: offer.name || null,
+      title: offer.title || null,
+      subtitle: offer.subtitle || null,
+      proof: {
+        womenThisWeek: pr.womenThisWeek || null,
+        ratingAvg: pr.ratingAvg || null,
+        ratingCount: pr.ratingCount || null,
+      },
+      highlight: String(offer.highlight || ''),
+      endsAt: offer.endsAt ? offer.endsAt.toISOString() : null,
+      ended: !!offer.ended,
+      serverNow: Date.now(),
+      wa: String(offer.whatsapp || '').replace(/\D/g, ''),
+      plans: plans.map((p) => ({
+        id: p.planId, title: p.title, currency: p.currency,
+        packages: p.packages.map((x) => ({ m: x.months, d: x.priceDurationId, label: x.label, list: x.listPrice, offer: x.offerPrice, pay: x.pay, save: x.save, pct: x.savePct, pm: x.perMonth })),
+      })),
+      classes: (tt.classes || []).map((c) => ({
+        time: c.time, part: c.part, type: c.type, level: c.level,
+        trainer: c.trainer, trainerImage: c.trainerImage || null, days: daysLabel(c.days),
+      })),
+      perDay: tt.perDay || 0,
+      trainers: (tt.trainers || []).slice(0, 8),
+      next: next || null,
+      ...extra,
+    },
+  });
+}
+
+/**
+ * POST /offer/:key/ticket  { planId, priceDurationId, email, phone }  (public)
+ *
+ * She picked a package on the page (Instagram, Facebook, an ad…): make her own
+ * payment ticket, so she pays right there. Price and discount are worked out
+ * here, never taken from the page. Her plan goes to the app account with this
+ * email or phone, or starts when she signs up with it (helper/paymentClaims.js).
+ * Only offers open to everyone; a campaign's own offer still goes by WhatsApp.
+ */
+async function startTicket(req, res) {
+  const no = (message) => res.json({ status: '0', message, data: {} });
+  const b = req.body || {};
+  const email = String(b.email || '').trim().toLowerCase();
+  const digits = String(b.phone || '').replace(/\D/g, '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) return no('Enter a valid email.');
+  if (digits.length < 10 || digits.length > 15) return no('Enter your WhatsApp number.');
+  const offer = req.params.key === '_latest' ? await currentOffer('_latest') : await loadOffer(req.params.key);
+  if (!canPayHere(offer)) return no('This offer has ended. Please reload the page.');
+  const planId = parseInt(b.planId, 10);
+  const priceDurationId = parseInt(b.priceDurationId, 10);
+  // Must be one of the packages this page shows.
+  const shown = (await offerPackages({ ...offer, static: undefined }))
+    .some((p) => Number(p.planId) === planId && p.packages.some((x) => Number(x.priceDurationId) === priceDurationId));
+  if (!shown) return no('This package is not available right now.');
+  const pr = await require('../../helper/campaignOffers').priceFor({ planId, priceDurationId, offerKey: offer.plain ? null : offer.key, country: offer.country });
+  if (pr.listPrice == null) return no('This package is not available right now.');
+  const paid = pr.offerPrice != null ? pr.offerPrice : pr.listPrice;
+  const three = Date.now() + 3 * 86400000;
+  const link = await require('../../models').MagicPaymentLink.create({
+    token: require('crypto').randomBytes(12).toString('hex'),
+    PlanId: planId, PriceDurationId: priceDurationId, phone: digits, email,
+    listPrice: pr.listPrice, paidAmount: paid, discountAmount: Math.max(0, pr.listPrice - paid),
+    discountReason: pr.offerPrice != null ? `campaign:${offer.key}` : null, offerKey: pr.offerPrice != null ? offer.key : null,
+    status: 'pending', expiresAt: new Date(offer.endsAt ? Math.min(three, new Date(offer.endsAt).getTime()) : three),
+    notes: 'Offer page',
+  });
+  return res.json({ status: '1', message: 'ok', data: { token: link.token } });
+}
+
+/** The newest offer running now that anyone may use, or null. */
+async function latestKey() {
+  try {
+    const all = await require('../../helper/campaignOffers').list();
+    const now = all.filter((o) => o.active && !o.ended && !o.notStarted && o.scope === 'everyone');
+    return now.length ? now[0].key : null;
+  } catch (e) {
+    console.error('[offer data] latest:', e.message);
+    return null;
+  }
+}
+
+/** GET /offer/_latest/data — for an offer page opened without a key. */
+async function latestOfferData(req, res) {
+  req.params.key = '_latest';
+  return offerData(req, res);
+}
+
+module.exports = { offerPage, offerData, latestOfferData, sendData, startTicket, firstName, notFoundPage };

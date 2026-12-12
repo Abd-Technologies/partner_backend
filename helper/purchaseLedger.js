@@ -55,10 +55,11 @@ async function decide(planImageId, status, adminId = null) {
   return row;
 }
 
-async function slipRejected(img, adminId) {
+async function slipRejected(img, adminId, rejectReason = null) {
   try {
     if (img) await decide(img.id, "rejected", adminId);
-    if (img) require("./crmHooks").paymentRejected(img, adminId);
+    if (img) await require("./trialGift").giveBack(img.id);
+    if (img) require("./crmHooks").paymentRejected(img, adminId, rejectReason);
   } catch (e) {
     console.error("[ledger] slipRejected:", e.message);
   }

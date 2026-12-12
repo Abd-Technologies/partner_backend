@@ -35,6 +35,11 @@ router.post('/verify_otp',otpLimit,asyncMiddleware(userController.verify_otp));
 router.post('/change_password_after_otp',otpLimit,asyncMiddleware(userController.change_password_after_otp));
 router.post('/update_profile',validateToken,asyncMiddleware(userController.update_profile));
 router.get('/get_profile',validateToken,asyncMiddleware(userController.get_profile));
+// Renewal (Dec 2026): checkout note + home cards. Read only.
+router.get('/package_preview', validateToken, asyncMiddleware(require('../../controllers/FrontSite/packageStatusController').packagePreview));
+router.get('/renewal_status', validateToken, asyncMiddleware(require('../../controllers/FrontSite/packageStatusController').renewalStatus));
+// Payment link button on the Select Payment screen (admin switches it on). Dec 2026.
+router.get('/payment_link', validateToken, asyncMiddleware(require('../../controllers/Admin/paymentLinkController').forApp));
 
 //FRONT WEBSITE APIS
 // Plan freeze (user-button flow). See docs/Freeze_Logic_Audit.md.

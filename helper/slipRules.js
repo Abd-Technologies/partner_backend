@@ -20,23 +20,47 @@ const AMOUNT_TOLERANCE_PKR = 50;
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-/** "16/10/2026", "16-Oct-2026", "16 October 26", "2026-10-16" → moment (PKT) or null. Day comes first (Pakistan). */
+/** "16/10/2026", "16-Oct-2026", "16 October 26", "2026-10-16",
+ *  Nov 2026: also month first, as JazzCash / EasyPaisa / bank apps print it:
+ *  "November 27, 2026", "Nov 27 2026", "27th November, 2026", "On November 27, 2026 at 18:08".
+ *  → moment (PKT) or null. For all-number dates the day comes first (Pakistan).
+ *  The date may sit anywhere in the text; the first real calendar date wins. */
 function parseSlipDate(str) {
   if (!str) return null;
-  const s = String(str).trim();
-  let d, m, y;
-  let r = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
-  if (r) [y, m, d] = [+r[1], +r[2], +r[3]];
-  if (!r && (r = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/.exec(s))) [d, m, y] = [+r[1], +r[2], +r[3]];
-  if (!r && (r = /^(\d{1,2})[\s\-]+([A-Za-z]+)[\s\-,]+(\d{2,4})/.exec(s))) {
-    const mi = MONTHS.indexOf(r[2].slice(0, 3).toLowerCase());
-    if (mi < 0) return null;
-    [d, m, y] = [+r[1], mi + 1, +r[3]];
+  const s = String(str).replace(/\s+/g, " ").trim();
+  const monthOf = (w) => {
+    const i = MONTHS.indexOf(String(w).slice(0, 3).toLowerCase());
+    // "Sept", "June"... fine; "at", "On", "Rs" are not months.
+    return i >= 0 && /^[A-Za-z]{3,9}\.?$/.test(w) ? i + 1 : null;
+  };
+  const make = (y, m, d) => {
+    if (!y || !m || !d) return null;
+    if (y < 100) y += 2000;
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const mm = moment.tz({ year: y, month: m - 1, day: d }, TZ);
+    return mm.isValid() ? mm.startOf("day") : null;
+  };
+  const tries = [
+    // 2026-10-16
+    [/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g, (r) => make(+r[1], +r[2], +r[3])],
+    // 16/10/2026, 16-10-26, 16.10.2026
+    [/\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/g, (r) => make(+r[3], +r[2], +r[1])],
+    // 16 Oct 2026, 16-October-26, 27th November, 2026
+    [/\b(\d{1,2})(?:st|nd|rd|th)?[\s\-]+([A-Za-z]{3,9}\.?)[\s\-,]+(\d{4}|\d{2})\b/gi, (r) => make(+r[3], monthOf(r[2]), +r[1])],
+    // November 27, 2026 / Nov 27 2026 / Oct-16-2026
+    [/\b([A-Za-z]{3,9}\.?)[\s\-]+(\d{1,2})(?:st|nd|rd|th)?[\s\-,]+(\d{4})\b/gi, (r) => make(+r[3], monthOf(r[1]), +r[2])],
+  ];
+  let best = null;
+  for (const [re, fn] of tries) {
+    re.lastIndex = 0;
+    let r;
+    while ((r = re.exec(s))) {
+      const d = fn(r);
+      // Earliest position in the text wins (the slip's own date is near the top).
+      if (d && (!best || r.index < best.at)) { best = { at: r.index, d }; break; }
+    }
   }
-  if (!r) return null;
-  if (y < 100) y += 2000;
-  const mm = moment.tz({ year: y, month: m - 1, day: d }, TZ);
-  return mm.isValid() ? mm.startOf("day") : null;
+  return best ? best.d : null;
 }
 
 /**
@@ -66,16 +90,21 @@ async function decideSlip(ocr, expectedAmount) {
     : null;
   checks.account = !!account;
 
-  const date = parseSlipDate(ocr.date);
+  // The OCR's picked date first; if that can't be read, look through the
+  // whole slip text (two-column slips often split the date from its label).
+  const date = parseSlipDate(ocr.date) || parseSlipDate(ocr.rawText);
   const today = moment.tz(TZ).startOf("day");
   const ageDays = date ? today.diff(date, "days") : null;
   checks.date = date != null && ageDays <= MAX_SLIP_AGE_DAYS && ageDays >= -1;
   checks.reference = !!ocr.refNumber;
   const amt = Number(ocr.amount) || 0;
-  checks.amount = amt > 0 && amt >= expectedAmount - AMOUNT_TOLERANCE_PKR;
+  // Same rule as the reason below, so the tick / warning on the admin screen
+  // always matches the "why it waits" text (it used to compare against the
+  // raw value, so a missing or "2,500"-style price showed a warning with no reason).
+  const expected = Number(String(expectedAmount == null ? "" : expectedAmount).replace(/[^0-9.]/g, "")) || 0;
+  checks.amount = expected > 0 ? amt > 0 && amt >= expected - AMOUNT_TOLERANCE_PKR : amt > 0;
 
   const problems = [];
-  const expected = Number(expectedAmount) || 0;
   if (expected > 0) {
     if (!(amt > 0)) problems.push("Amount not read");
     else if (amt < expected - AMOUNT_TOLERANCE_PKR) problems.push(`Paid Rs ${amt} of Rs ${expected}`);
@@ -106,31 +135,25 @@ async function decideSlip(ocr, expectedAmount) {
 }
 
 /**
- * The amount an in-app slip must show, from the server's own prices:
- * this plan + duration's prices (and her live trial-offer price, if any).
+ * What an in-app slip must show, from the server's own prices: this plan +
+ * duration's RUPEE prices (and her live trial-offer price, if any).
+ *   → { expected: number|null, foreign: "AED"|null }
  * The price the phone sent is used only if it is one of those; otherwise the
- * lowest real price is expected. null = no price known (amount not checked).
+ * lowest rupee price is expected. `foreign`: the phone's price is a real price
+ * in another currency, so the slip must be checked by a person (a number alone
+ * can't tell AED 150 from Rs 150). expected null = no price known.
  */
-async function expectedPriceFor({ userId, planId, durationId, clientPrice }) {
-  const { Price, TrialOffer } = require("../models");
-  const where = { planId };
-  if (durationId) where.durationId = durationId;
-  let allowed = (await Price.findAll({ where, attributes: ["priceAmount"], raw: true }))
-    .map((p) => Number(String(p.priceAmount).replace(/[^0-9.]/g, "")))
-    .filter((n) => n > 0);
-  try {
-    const offer = userId ? await TrialOffer.findOne({ where: { userId, redeemedAt: null } }) : null;
-    if (offer && new Date(offer.expiresAt) > new Date()) {
-      const items = typeof offer.items === "string" ? JSON.parse(offer.items) : offer.items;
-      for (const i of items || []) {
-        if (Number(i.planId) === Number(planId) && (!durationId || Number(i.durationId) === Number(durationId))) allowed.push(Number(i.offerPrice));
-      }
-    }
-  } catch (_) { /* no offers table: plan prices only */ }
-  allowed = allowed.filter((n) => n > 0);
-  if (!allowed.length) return null;
-  const client = Number(clientPrice);
-  return allowed.includes(client) ? client : Math.min(...allowed);
+async function slipPriceFor({ userId, planId, durationId, clientPrice }) {
+  const { pricesOf, trialOfferPrices, num } = require("./rupees");
+  const list = [...(await pricesOf(planId, durationId)), ...(await trialOfferPrices(userId, planId, durationId))];
+  if (!list.length) return { expected: null, foreign: null };
+  const client = num(clientPrice);
+  const rupees = list.filter((p) => p.rupees).map((p) => p.amount);
+  if (rupees.includes(client)) return { expected: client, foreign: null };
+  const other = list.find((p) => !p.rupees && p.amount === client);
+  if (other) return { expected: client, foreign: other.currency };
+  if (!rupees.length) return { expected: client || null, foreign: list[0].currency };
+  return { expected: Math.min(...rupees), foreign: null };
 }
 
-module.exports = { decideSlip, parseSlipDate, expectedPriceFor, MAX_SLIP_AGE_DAYS, AMOUNT_TOLERANCE_PKR };
+module.exports = { decideSlip, parseSlipDate, slipPriceFor, MAX_SLIP_AGE_DAYS, AMOUNT_TOLERANCE_PKR };

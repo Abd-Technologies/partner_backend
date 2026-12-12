@@ -79,10 +79,13 @@ const AMOUNT_PATTERNS = [
 const DATE_PATTERNS = [
   // dd/mm/yyyy or dd-mm-yyyy or dd.mm.yyyy
   /\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/g,
-  // "12 May 2026" or "12-May-2026"
-  /\b(\d{1,2})[\s\-]+([A-Za-z]+)[\s\-]+(\d{2,4})\b/g,
+  // "12 May 2026" or "12-May-2026" (a real month name, so "5 at 18" is never a date)
+  /\b(\d{1,2})(?:st|nd|rd|th)?[\s\-]+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?)[\s\-,]+(\d{2,4})\b/gi,
   // ISO 8601 "2026-05-12"
   /\b(\d{4})-(\d{2})-(\d{2})\b/g,
+  // Nov 2026: month first, as JazzCash / bank apps print it —
+  // "November 27, 2026", "Nov 27 2026", "Oct 5th, 2026"
+  /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/gi,
 ];
 
 // Parse a raw text into structured data.
@@ -323,10 +326,15 @@ async function extractSlipData(imagePath, expected = {}) {
       }],
     };
 
+    // Dec 2026: never wait more than 15 s. With no limit a slow OCR held
+    // the upload open, the app timed out and showed an error while the
+    // server went on to activate her plan. On timeout the slip goes to the
+    // admin queue (OCR is non-fatal in addImage).
     const resp = await fetch(`${VISION_ENDPOINT}?key=${apiKey}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(Number(process.env.VISION_TIMEOUT_MS) || 15000),
     });
     if (!resp.ok) {
       const errText = await resp.text();

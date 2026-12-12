@@ -49,6 +49,14 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.STRING(),
       allowNull: true,
     },
+    // Dec 2026: admin switch in the portal. Off = hidden from the app's
+    // plans screen (no new sales); customers already on it unaffected.
+    // Migration 20261203120000-plan-show-in-app (runs at start).
+    showInApp: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: true,
+    },
   });
 
   // Keep planType in step with the category (Oct 2026): new plans get it,

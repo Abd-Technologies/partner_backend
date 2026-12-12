@@ -208,7 +208,9 @@ exports.updateOwnProfile = async (req, res) => {
       }
     }
     if (Object.keys(userUpdates).length) {
-      await User.update(userUpdates, { where: { id: userId } });
+      // Not a bulk User.update: that skips the hook that tells the CRM her goal.
+      const me = await User.findByPk(userId);
+      if (me) await me.update(userUpdates);
     }
 
     return res.json(

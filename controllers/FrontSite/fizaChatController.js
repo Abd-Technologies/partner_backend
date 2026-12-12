@@ -15,6 +15,19 @@ const { User } = require("../../models");
 const { crmCall } = require("../../helper/crmApi");
 const { createTicketFor } = require("./appIssueController");
 
+// Dec 2026: her day snapshot goes to Luna only when the message is about her
+// body or routine (English + Roman Urdu). "ok", "thanks", payment or app
+// questions don't need it, so they cost fewer AI tokens.
+const SNAPSHOT_RE = new RegExp([
+  "class", "workout", "exercise", "yoga", "hiit", "pilates", "zumba", "train", "gym", "stretch", "walk", "step",
+  "period", "cycle", "phase", "pms", "cramp", "pain", "bleed", "flow", "ovulat", "luteal", "follicular", "menstrua",
+  "tired", "energy", "sleep", "water", "mood", "stress", "sore", "headache", "bloat", "weak",
+  "diet", "meal", "food", "eat", "calorie", "breakfast", "lunch", "dinner", "snack", "weight", "kg", "streak",
+  "plan", "package", "subscription", "trial", "expire", "renew", "days left", "paid", "pay", "slip", "transfer", "price", "discount",
+  "today", "tomorrow", "aaj", "kal", "thak", "neend", "pani", "khana", "dard", "mahwari", "periods", "wazan", "kya karun", "kya karoon",
+].join("|"), "i");
+const wantsSnapshot = (text) => SNAPSHOT_RE.test(String(text || ""));
+
 const AUTO_TICKET = { app_bug_complex: "APP_ISSUE", complaint: "OTHER" };
 
 async function profile(userId) {
@@ -81,7 +94,19 @@ exports.send = async (req, res) => {
       handoff,
       assistant,
       ...who,
+      // Dec 2026: her day in a few lines (phase, classes, logs, plan), so
+      // Luna answers from her own data. Only the in-app assistant gets it.
+      ...(assistant === "luna" && wantsSnapshot(message)
+        ? { snapshot: await require("./DashboardController").buildChatSnapshot(req.user.id) }
+        : {}),
     });
+
+    // Dec 2026: her answer to the day-2 "What stopped you?" push, saved for
+    // the day-14 push (helper/notifications/trialEnded.js). Never blocks.
+    if (message && assistant === "luna") {
+      require("../../helper/notifications/trialEnded").saveWhyReply(req.user.id, message)
+        .catch((e) => console.error("[fiza-chat] why reply:", e.message));
+    }
 
     // The assistant flagged an app bug / complaint → open a ticket for her too.
     const cat = data && AUTO_TICKET[data.escalate];

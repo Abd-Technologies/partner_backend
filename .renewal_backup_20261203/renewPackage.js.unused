@@ -1,0 +1,104 @@
+// Early renewal = a fresh package (Dec 2026).
+//
+// Before: renewing the same package while it was still running only pushed
+// the end date of the SAME UserPlan row. Everything counted "per package"
+// (initial + follow-up consultation, Day 7 / 15 / 30 check-ins, the renew
+// popup) is keyed on that row's id, so an early renewer never got them
+// again, while a client who let her plan lapse and then paid got all of
+// them fresh. That rewarded lapsing.
+//
+// Now an early renewal opens a NEW UserPlan row, exactly like a late
+// renewal does, but she loses nothing:
+//   • start now, end = her remaining days + the days she just paid for
+//     (same end date the old "extend" gave her);
+//   • her current meal plan moves to the new row, so the Diet tab keeps
+//     showing it until the dietitian delivers the renewed plan;
+//   • upcoming booked calls move to the new row;
+//   • the old row is closed (status off, ended now, planStatus 'expired').
+// Check-in history (Day 7 review, progress submissions) stays on the old
+// row, so the new package's check-ins start over.
+//
+// A paused (frozen) plan keeps the old "extend" behaviour: moving a freeze
+// to a new row isn't worth the risk.
+
+const { Op } = require("sequelize");
+
+const DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * @param {object} existingPlan  live UserPlan of the same package
+ * @param {object} o  { newPlanDays, price, durationIdPlan, now }
+ * @returns {Promise<{ plan: object, renewedFrom: number|null }>}
+ */
+async function renewSamePlan(existingPlan, o) {
+  const { UserPlan, DietPlan, Appointment } = require("../models");
+  const now = o.now || new Date();
+
+  if (existingPlan.frozenAt) {
+    const remainingDays = Math.ceil((existingPlan.expireDate.getTime() - now.getTime()) / DAY);
+    existingPlan.expireDate = new Date(now.getTime() + (remainingDays + o.newPlanDays) * DAY);
+    existingPlan.buyingDate = now;
+    existingPlan.price = o.price;
+    existingPlan.durationIdPlan = o.durationIdPlan || null;
+    await existingPlan.save();
+    return { plan: existingPlan, renewedFrom: null };
+  }
+
+  const remainingMs = Math.max(0, existingPlan.expireDate.getTime() - now.getTime());
+  const fresh = await UserPlan.create({
+    buyingDate: now,
+    expireDate: new Date(now.getTime() + remainingMs + o.newPlanDays * DAY),
+    userId: existingPlan.userId,
+    PlanId: existingPlan.PlanId,
+    price: o.price,
+    durationIdPlan: o.durationIdPlan || null,
+    dietitionLink: existingPlan.dietitionLink || null,
+    status: true,
+  });
+
+  // Same dietitian as before (continuity). Raw update: the column may not
+  // be declared on the model.
+  try {
+    if (existingPlan.dietitianId || existingPlan.get("dietitianId")) {
+      await UserPlan.update(
+        { dietitianId: existingPlan.dietitianId || existingPlan.get("dietitianId") },
+        { where: { id: fresh.id } }
+      );
+    }
+  } catch (_) { /* column not there: planDietitianAssign sets it */ }
+
+  try {
+    if (DietPlan) {
+      await DietPlan.update({ userPlanId: fresh.id }, { where: { userPlanId: existingPlan.id } });
+    }
+  } catch (e) {
+    console.error("[renew] move diet plan:", e.message);
+  }
+
+  try {
+    if (Appointment) {
+      await Appointment.update(
+        { planId: fresh.id },
+        {
+          where: {
+            planId: existingPlan.id,
+            date: { [Op.gte]: now },
+            status: { [Op.in]: ["pending", "confirmed"] },
+          },
+        }
+      );
+    }
+  } catch (e) {
+    console.error("[renew] move bookings:", e.message);
+  }
+
+  existingPlan.status = false;
+  existingPlan.expireDate = now;
+  existingPlan.planStatus = "expired";
+  await existingPlan.save();
+
+  console.log(`[renew] user ${existingPlan.userId}: package ${existingPlan.id} renewed early as ${fresh.id}`);
+  return { plan: fresh, renewedFrom: existingPlan.id };
+}
+
+module.exports = { renewSamePlan };

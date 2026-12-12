@@ -71,6 +71,10 @@ function getBucket(daysSince) {
 async function sendTrialChurnedNudges() {
   try {
     const paidPlanUserIds = await getPaidPlanUserIds();
+    const { TrialJourney } = require('../../models');
+    const trialJourneyUserIds = new Set(
+      TrialJourney ? (await TrialJourney.findAll({ attributes: ['userId'], raw: true })).map((r) => r.userId) : []
+    );
 
     const users = await User.findAll({
       where: {
@@ -86,6 +90,11 @@ async function sendTrialChurnedNudges() {
 
     for (const user of users) {
       if (paidPlanUserIds.has(user.id)) { results.skippedPaid++;   continue; }
+      // Dec 2026: starting today's trial (TrialJourney) also sets
+      // usedFreeTrial, so this OLD channel told current trial users "Your
+      // free trial just ended" from day 2. TrialJourney users have their
+      // own trial-ended messages (trialMoments / trialJourneyChurned).
+      if (trialJourneyUserIds.has(user.id)) { results.skippedWindow++; continue; }
 
       // updatedAt = when user.status → false was saved (= trial expiry proxy).
       const daysSince = moment().diff(moment(user.updatedAt), 'days');

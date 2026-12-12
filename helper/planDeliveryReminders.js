@@ -87,6 +87,8 @@ async function sendPlanDeliveryReminders() {
         });
         if (newer) continue;
         if (await isDelivered(a.userId, a.status_changed_at)) continue;
+        // Dec 2026: she moved to a package without a dietitian: nothing owed.
+        if (!(await require("./packageChange").hasLiveDietitianPackage(a.userId))) continue;
 
         const [client, dietitian] = await Promise.all([
           User.findByPk(a.userId, { attributes: ["firstName", "lastName"] }),

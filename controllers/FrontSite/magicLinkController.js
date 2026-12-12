@@ -127,6 +127,9 @@ async function createLink(req, res) {
       payerRelationship,
       validDays,
       notes,
+      offerKey,
+      country,
+      appUserId,
     } = req.body;
 
     if (!listPrice || !paidAmount) {
@@ -140,7 +143,49 @@ async function createLink(req, res) {
     if (paidNum > listNum) {
       return res.status(200).json(ApiResponse('0', 'paidAmount cannot exceed listPrice', {}));
     }
-    {
+    // Dec 2026 — links made by the CRM (signed): the list price must be the
+    // app's own price for this plan + length, and a lower price is accepted
+    // ONLY when it is exactly what an active campaign offer gives
+    // (helper/campaignOffers.js). No free-typed discounts. Links made in the
+    // admin portal keep the older range rule below.
+    let offerUsed = null;
+    let offerEndsAt = null;
+    let gift = null; // her trial gift: the link is for her account only
+    if (req.crmVerified) {
+      if (!PlanId || !PriceDurationId) {
+        return res.status(200).json(ApiResponse('0', 'Choose the plan and its length.', {}));
+      }
+      const pr = await require('../../helper/campaignOffers').priceFor({
+        planId: PlanId, priceDurationId: PriceDurationId, offerKey, country: country || 'Pakistan', appUserId,
+      });
+      if (pr.listPrice == null) {
+        return res.status(200).json(ApiResponse('0', pr.reason || 'No app price for this plan and length.', {}));
+      }
+      if (listNum !== pr.listPrice) {
+        return res.status(200).json(ApiResponse('0',
+          `The price of this package in the app is Rs ${pr.listPrice}. Please refresh the plans.`, { listPrice: pr.listPrice }));
+      }
+      if (paidNum !== listNum) {
+        if (!offerKey && !pr.gift) {
+          return res.status(200).json(ApiResponse('0',
+            'A lower price needs an active campaign offer. Set the offer on the campaign in the CRM.', { listPrice: pr.listPrice }));
+        }
+        if (pr.offerPrice == null) {
+          return res.status(200).json(ApiResponse('0', `Offer not applied: ${pr.reason}.`, { listPrice: pr.listPrice }));
+        }
+        if (paidNum !== pr.offerPrice) {
+          return res.status(200).json(ApiResponse('0',
+            `The offer price for this package is Rs ${pr.offerPrice}.`, { listPrice: pr.listPrice, offerPrice: pr.offerPrice }));
+        }
+        if (pr.gift) {
+          gift = pr.gift;
+          offerEndsAt = gift.endsAt;
+        } else {
+          offerUsed = pr.offer.key;
+          offerEndsAt = pr.offer.endsAt || null;
+        }
+      }
+    } else {
       const range = await planPriceRange(PlanId);
       if (!range) {
         if (!(await callerIsAdmin(req))) {
@@ -163,7 +208,9 @@ async function createLink(req, res) {
 
     const discountAmount = Math.max(0, parseInt(listPrice, 10) - parseInt(paidAmount, 10));
     const days = parseInt(validDays || 3, 10);
-    const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+    let expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+    // An offer link can't outlive its offer.
+    if (offerEndsAt && new Date(offerEndsAt) < expiresAt) expiresAt = new Date(offerEndsAt);
 
     // Generate a unique token (retry up to 5 times if collision)
     let token;
@@ -186,10 +233,12 @@ async function createLink(req, res) {
         ? String(email).trim().toLowerCase().slice(0, 160)
         : null,
       crmLeadId: crmLeadId || null,
+      ...(gift ? { UserId: Number(appUserId) } : {}),
       listPrice: parseInt(listPrice, 10),
       paidAmount: parseInt(paidAmount, 10),
       discountAmount,
-      discountReason: discountReason || null,
+      discountReason: gift ? gift.reason : offerUsed ? `campaign:${offerUsed}` : (discountReason || null),
+      offerKey: offerUsed,
       createdByRepId: req.user?.id || null,
       payerName: payerName || null,
       payerRelationship: payerRelationship ? String(payerRelationship).toLowerCase() : null,
@@ -205,6 +254,8 @@ async function createLink(req, res) {
       id: link.id,
       token,
       url,
+      // Dec 2026: her personal pay page on this backend (transfer + slip, or online).
+      payUrl: `${(process.env.PUBLIC_BASE_URL || 'https://backend.thefither.com').replace(/\/+$/, '')}/pay/${token}`,
       expiresAt: link.expiresAt,
       listPrice: link.listPrice,
       paidAmount: link.paidAmount,
@@ -309,20 +360,10 @@ async function redeemWithSlip(link, { imagePath, userId = null, payerName = null
     console.warn('OCR failed (non-fatal):', err.message);
   }
 
-  // Same transaction / reference used before?
-  if (ocrResult?.refNumber) {
-    const dup = await PlanImage.findOne({
-      attributes: ['id', 'UserId', 'createdAt', 'verifyStatus'],
-      where: { ocrTransactionId: ocrResult.refNumber },
-    });
-    if (dup && dup.verifyStatus === 'rejected') {
-      return fail(200, 'This payment slip was not approved before, so it can\'t be used again. Please contact support.', { duplicateOf: dup.id, rejected: true });
-    }
-    if (dup) {
-      console.warn(`⚠️ Duplicate transaction ID: ${ocrResult.refNumber} already used by PlanImage id=${dup.id}`);
-      return fail(200, 'This payment slip has already been used. Each transaction can only be redeemed once. Contact support if you believe this is an error.', { duplicateOf: dup.id });
-    }
-  }
+  // Same transaction / reference used before? (helper/slipReuse.js)
+  const { check, RECHECK_REASON } = require('../../helper/slipReuse');
+  const reuse = await check({ ref: ocrResult?.refNumber, userId: ownerId, link });
+  if (!reuse.ok) return fail(200, reuse.message, reuse.data);
 
   let passed = false;
   let approvalReason = null;
@@ -331,10 +372,17 @@ async function redeemWithSlip(link, { imagePath, userId = null, payerName = null
     slipDecision = await require('../../helper/slipRules').decideSlip(ocrResult, link.paidAmount);
     passed = slipDecision.autoApproved;
     approvalReason = slipDecision.reason;
+    // Not a rupee price: a person checks the slip (helper/rupees.js).
+    const currency = await require('../../helper/rupees').linkCurrency(link);
+    if (currency !== 'PKR') {
+      passed = false;
+      approvalReason = `The price is ${currency} ${link.paidAmount}, not rupees — please check the slip by hand`;
+    }
   } catch (e) {
     console.error('[slipRules] decide failed:', e.message);
     approvalReason = 'Slip check failed — admin review';
   }
+  if (reuse.recheck) { passed = false; approvalReason = RECHECK_REASON; }
   const waitingForSignup = passed && !ownerId;
 
   const planImage = await PlanImage.create({
@@ -391,6 +439,7 @@ async function redeemWithSlip(link, { imagePath, userId = null, payerName = null
       approvalReason = 'Auto-approve failed — admin review required';
     }
   }
+  if (waitingForSignup) require('../../helper/mailer').paymentConfirmed(planImage);
   if (!autoApproved && !waitingForSignup) {
     require('../../helper/paymentVerify').notifySlipForReview(planImage, approvalReason).catch(() => {});
   }
@@ -398,10 +447,13 @@ async function redeemWithSlip(link, { imagePath, userId = null, payerName = null
   link.status = 'redeemed';
   link.redeemedAt = new Date();
   link.redeemedPlanImageId = planImage.id;
+  await require('../../helper/trialGift').markUsed(link, planImage.id);
   if (ownerId && !link.UserId) link.UserId = ownerId;
   await link.save();
 
   const verificationStatus = autoApproved ? 'verified' : waitingForSignup ? 'verified_waiting_signup' : 'pending_review';
+  // Dec 2026: tell the CRM now (stops payment follow-ups, marks her paid / checking).
+  require('../../helper/crmHooks').paymentLinkUpdate(link, planImage, { status: verificationStatus, method: 'slip' }).catch(() => {});
   const message = autoApproved
     ? 'Payment verified — your plan is now active!'
     : waitingForSignup
@@ -450,9 +502,13 @@ async function redeemLink(req, res) {
     }
     // userId from the form is NOT trusted any more: only a verified login.
     if (req.body.userId) console.warn(`[magic-link] ignoring userId=${req.body.userId} from the form; using the login instead`);
+    // Dec 2026: no login (the web pay page) → the one app account with the
+    // link's phone or email, so her plan starts now, not at her next app open.
+    let userId = await trustedUserId(req);
+    if (!userId && link) userId = await require('../../helper/paymentClaims').findAccountFor(link);
     const out = await redeemWithSlip(link, {
       imagePath: req.file.path.replace(/\\/g, '/'),
-      userId: await trustedUserId(req),
+      userId,
       payerName: req.body.payerName,
       payerRelationship: req.body.payerRelationship,
     });
@@ -465,7 +521,7 @@ async function redeemLink(req, res) {
 }
 
 // The CRM, signed (routes/internal.js): she sent the slip on WhatsApp.
-//   { token, image_base64, mime?, app_user_id? }
+//   { token, image_base64, mime?, app_user_id?, email? }
 const MIME_EXT = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/heic': '.heic', 'image/heif': '.heif' };
 async function redeemFromCrm(req, res) {
   try {
@@ -476,6 +532,9 @@ async function redeemFromCrm(req, res) {
     const buf = Buffer.from(String(b64), 'base64');
     if (!buf.length || buf.length > 8 * 1024 * 1024) return res.status(400).json(ApiResponse('0', 'Image is empty or bigger than 8 MB', {}));
     const link = await MagicPaymentLink.findOne({ where: { token: String(token) } });
+    // The email she sent with it: her account, or the one she will sign up with.
+    const email = goodEmail(req.body.email);
+    if (email && link && !link.UserId && link.status !== 'redeemed' && link.email !== email) { link.email = email; await link.save(); }
     const file = path.join(slipUploadDir, `slip-wa-${Date.now()}-${Math.floor(Math.random() * 1e9)}${ext}`);
     fs.writeFileSync(file, buf);
     let userId = null;
@@ -497,7 +556,35 @@ async function redeemFromCrm(req, res) {
   }
 }
 
+const goodEmail = (e) => {
+  const v = String(e || '').trim().toLowerCase();
+  return v.length <= 160 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : null;
+};
+
+// The CRM, signed: her email came after the slip.  { token, email }
+// Puts it on her payment; an account with that email gets its plan now.
+async function emailFromCrm(req, res) {
+  const email = goodEmail(req.body && req.body.email);
+  const link = email && req.body.token ? await MagicPaymentLink.findOne({ where: { token: String(req.body.token) } }) : null;
+  if (!link) return res.json(ApiResponse('0', 'Payment or email not found', {}));
+  if (link.UserId) return res.json(ApiResponse('1', 'Already on her account', { started: false }));
+  const isNew = link.email !== email;
+  if (isNew) { link.email = email; await link.save(); }
+  let started = false;
+  if (link.status === 'redeemed') {
+    const claims = require('../../helper/paymentClaims');
+    const id = await claims.findAccountFor(link);
+    if (id) started = (await claims.claimFor(await User.findByPk(id))).started > 0;
+    if (!id && isNew) {
+      const img = link.redeemedPlanImageId ? await PlanImage.findByPk(link.redeemedPlanImageId) : null;
+      if (img && img.ocrData && img.ocrData.waitingForSignup === true) require('../../helper/mailer').paymentConfirmed(img);
+    }
+  }
+  return res.json(ApiResponse('1', 'Saved', { started }));
+}
+
 module.exports = {
+  emailFromCrm,
   createLink,
   getLink,
   redeemLink,

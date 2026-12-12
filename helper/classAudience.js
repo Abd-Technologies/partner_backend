@@ -65,7 +65,7 @@ async function getClassUsers() {
   plans.forEach((p) => p.userId && byId.set(p.userId, { isTrial: false }));
 
   if (TrialJourney) {
-    let trialDays = 3;
+    let trialDays = 7;
     try { trialDays = require("./trialState").getTrialDays(); } catch (_) {}
     const trials = await TrialJourney.findAll({
       where: {

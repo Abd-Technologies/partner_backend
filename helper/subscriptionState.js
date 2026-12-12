@@ -18,22 +18,45 @@ function isLive(p, now) {
 
 function stateFor(plans, titles, now = new Date()) {
   const byExpiry = (a, b) => new Date(b.expireDate || 0) - new Date(a.expireDate || 0);
-  const paid = plans.filter((p) => !p.isTrial).sort(byExpiry);
-  const trials = plans.filter((p) => p.isTrial).sort(byExpiry);
-  const pick = (p, status) => ({ status, plan_title: titles.get(p.PlanId) || null, expires_at: p.expireDate || null });
+  // The old "Free Trial" package is a trial too, though it isn't marked isTrial.
+  const isTrial = (p) => p.isTrial || /^free trial$/i.test(String(titles.get(p.PlanId) || "").trim());
+  const paid = plans.filter((p) => !isTrial(p)).sort(byExpiry);
+  const trials = plans.filter(isTrial).sort(byExpiry);
+  // When she first paid: how the CRM knows a past member from an ended trial.
+  const firstPaid = paid.map((p) => p.buyingDate || p.expireDate).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null;
+  const pick = (p, status) => ({ status, plan_title: titles.get(p.PlanId) || null, expires_at: p.expireDate || null, paid_started_at: firstPaid });
 
   const livePaid = paid.find((p) => isLive(p, now));
   if (livePaid) return pick(livePaid, livePaid.frozenAt ? "frozen" : "active");
   const liveTrial = trials.find((p) => isLive(p, now));
-  if (liveTrial) return pick(liveTrial, "trial");
+  if (liveTrial) return { ...pick(liveTrial, "trial"), plan_title: "Free trial" };
   if (paid.length) {
     const last = paid[0];
     const cancelled = last.cancelledAt || String(last.planStatus || "").toLowerCase() === "cancelled";
     return pick(last, cancelled ? "cancelled" : "expired");
   }
-  if (trials.length) return pick(trials[0], "expired");
-  return { status: "none", plan_title: null, expires_at: null };
+  if (trials.length) return { ...pick(trials[0], "expired"), plan_title: "Free trial" };
+  return { status: "none", plan_title: null, expires_at: null, paid_started_at: null };
 }
+
+/**
+ * A trial's real dates. Her trial plan row is a placeholder that lives 90
+ * days; the trial itself runs from TrialJourney.startedAt for the trial
+ * length. A placeholder with no started trial is dropped.
+ */
+async function realTrials(ids, plans) {
+  if (!ids.length || !plans.some((p) => p.isTrial)) return plans;
+  const { TrialJourney } = require("../models");
+  const rows = await TrialJourney.findAll({ where: { userId: { [Op.in]: ids } }, attributes: ["userId", "startedAt"], raw: true });
+  const start = new Map(rows.filter((r) => r.startedAt).map((r) => [r.userId, new Date(r.startedAt)]));
+  const len = require("./trialState").getTrialDays() * 86400000;
+  return plans
+    .filter((p) => !p.isTrial || start.has(p.userId))
+    .map((p) => (p.isTrial ? { ...p, buyingDate: start.get(p.userId), expireDate: new Date(start.get(p.userId).getTime() + len) } : p));
+}
+
+/** "Trial offer 20%" → trial_gift, "campaign:x" → campaign_offer, else full. */
+const paidWith = (reason) => (/^Trial offer/i.test(reason || "") ? "trial_gift" : /^campaign:/i.test(reason || "") ? "campaign_offer" : "full");
 
 /**
  * extrasFor(userIds, plans) — what makes her personal to the CRM (Nov 2026):
@@ -63,14 +86,17 @@ async function extrasFor(ids, plans, now = new Date()) {
   try {
     const journeys = await TrialJourney.findAll({
       where: { userId: { [Op.in]: ids } },
-      attributes: ["userId", "startedAt", "day1AttendedAt", "day2AttendedAt", "day3AttendedAt"],
+      attributes: ["userId", "startedAt"],
       raw: true,
     });
     for (const j of journeys) {
       const o = out.get(j.userId);
       if (!o) continue;
       if (j.startedAt) o.trial_started_at = j.startedAt;
-      o.trial_classes_attended = ["day1AttendedAt", "day2AttendedAt", "day3AttendedAt"].filter((k) => j[k]).length;
+      // Counted for recent trials only (older ones don't change).
+      if (j.startedAt && now - new Date(j.startedAt) < 30 * 86400000) {
+        o.trial_classes_attended = await require("./trialClasses").countTrialClassesAttended(j.userId, j).catch(() => 0);
+      }
     }
   } catch (e) { console.warn("[subscriptionState] trial journeys:", e.message); }
 
@@ -91,6 +117,16 @@ async function extrasFor(ids, plans, now = new Date()) {
       if (o) { o.classes_total = Number(r.n) || 0; o.last_class_at = r.last_at || null; }
     }
   } catch (e) { console.warn("[subscriptionState] classes:", e.message); }
+  // How she paid the first time.
+  try {
+    const { PlanPurchase, PlanImage } = require("../models");
+    const first = await PlanPurchase.findAll({ where: { userId: { [Op.in]: ids }, kind: "new" }, attributes: ["userId", "planImageId"], raw: true });
+    const imgs = first.length
+      ? await PlanImage.findAll({ where: { id: { [Op.in]: first.map((f) => f.planImageId).filter(Boolean) } }, attributes: ["id", "discountReason"], raw: true })
+      : [];
+    const why = new Map(imgs.map((i) => [i.id, i.discountReason]));
+    for (const f of first) if (out.has(f.userId)) out.get(f.userId).paid_with = paidWith(why.get(f.planImageId));
+  } catch (e) { console.warn("[subscriptionState] paid with:", e.message); }
   return out;
 }
 
@@ -103,7 +139,7 @@ async function page({ limit = 500, offset = 0 } = {}) {
     attributes: ["id"], order: [["id", "ASC"]], limit: lim, offset: off, raw: true,
   });
   const ids = users.map((u) => u.id);
-  const plans = ids.length
+  let plans = ids.length
     ? await UserPlan.findAll({
         where: { userId: { [Op.in]: ids } },
         attributes: ["id", "userId", "PlanId", "isTrial", "status", "planStatus", "expireDate", "frozenAt", "cancelledAt", "buyingDate"],
@@ -115,6 +151,7 @@ async function page({ limit = 500, offset = 0 } = {}) {
     (planIds.length ? await Plan.findAll({ where: { id: { [Op.in]: planIds } }, attributes: ["id", "title"], raw: true }) : [])
       .map((p) => [p.id, p.title])
   );
+  plans = await realTrials(ids, plans);
   const byUser = new Map(ids.map((id) => [id, []]));
   for (const p of plans) byUser.get(p.userId)?.push(p);
   const now = new Date();
@@ -125,4 +162,4 @@ async function page({ limit = 500, offset = 0 } = {}) {
   };
 }
 
-module.exports = { page, stateFor, isLive, extrasFor };
+module.exports = { page, stateFor, isLive, extrasFor, realTrials, paidWith };

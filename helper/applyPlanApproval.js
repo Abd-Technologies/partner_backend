@@ -53,45 +53,40 @@ async function applyPlanApproval(planImage, opts = {}) {
     const newPlanDays = dayMatch ? parseInt(dayMatch[0], 10) : 30;
     const now = new Date();
 
-    // Check existing active plan for same user + plan
-    const existingPlan = await UserPlan.findOne({
-      where: {
-        userId: image.UserId,
-        PlanId: image.PlanId,
-        expireDate: { [Op.gte]: now },
-        status: true,
-      },
-    });
-
-    let userPlanId;
-    let extended = false;
-
-    if (existingPlan) {
-      // Extend by remaining days + new days
-      const remainingMs = existingPlan.expireDate.getTime() - now.getTime();
-      const remainingDays = Math.ceil(remainingMs / (1000 * 60 * 60 * 24));
-      const totalDays = remainingDays + newPlanDays;
-
-      existingPlan.expireDate     = new Date(now.getTime() + totalDays * 24 * 60 * 60 * 1000);
-      existingPlan.buyingDate     = now;
-      existingPlan.price          = image.paidAmount || image.price;
-      existingPlan.durationIdPlan = image.PriceDurations?.id || image.PriceDurationId || null;
-      await existingPlan.save();
-
-      userPlanId = existingPlan.id;
-      extended = true;
-    } else {
-      const created = await UserPlan.create({
-        buyingDate:     now,
-        expireDate:     new Date(now.getTime() + newPlanDays * 24 * 60 * 60 * 1000),
-        userId:         image.UserId,
-        PlanId:         image.PlanId,
-        price:          image.paidAmount || image.price,
-        durationIdPlan: image.PriceDurations?.id || image.PriceDurationId || null,
-        status:         true,
-      });
-      userPlanId = created.id;
+    // Dec 2026: every purchase goes through helper/packageChange.js
+    // (renewal / upgrade / downgrade / switch / new, grace period, 11:59 pm
+    // end, meal plan and bookings carried or cancelled).
+    const pkg = require('./packageChange');
+    const paidAt = image.createdAt ? new Date(image.createdAt) : now;
+    const cls = await pkg.classify({ userId: image.UserId, planId: image.PlanId, paidAt, now });
+    // A package CHANGE while a package is live closes that package and can
+    // cancel her calls: never on an AI approval. It waits for an admin to
+    // confirm the money; until then nothing changes for her.
+    if (opts.approvalSource === 'auto' && cls.current && ['upgrade', 'downgrade', 'switch'].includes(cls.kind)) {
+      return {
+        ok: false,
+        needsAdmin: true,
+        kind: cls.kind,
+        error: `Package ${cls.kind} (${cls.current.Plan ? cls.current.Plan.title : 'current plan'} to ${cls.newPlan.title}): an admin must confirm the payment first`,
+      };
     }
+    const started = await pkg.startPackage({
+      userId:         image.UserId,
+      planId:         image.PlanId,
+      newPlanDays,
+      price:          image.paidAmount || image.price,
+      durationIdPlan: image.PriceDurations?.id || image.PriceDurationId || null,
+      paidAt,
+      now,
+    });
+    const userPlanId = started.plan.id;
+    // Dec 2026: the package has started, so she is active NOW. This used to
+    // be set at the very end; if any step in between failed she had a plan
+    // but the app still showed the unpaid home (user.status false).
+    await User.update({ status: true }, { where: { id: image.UserId } });
+    // `extended`: she had days before this slip. If the slip is later put
+    // on hold, only the days it added come off (helper/paymentVerify.js).
+    const extended = started.kind !== 'new';
 
     // Mark this slip as processed
     image.status = 0;
@@ -110,6 +105,10 @@ async function applyPlanApproval(planImage, opts = {}) {
       require('./paymentVerify').notifyAutoApproved(image).catch(() => {});
     }
 
+    // Dec 2026: the package has started. Everything below is follow-up work;
+    // a failure there is logged but no longer turns a started plan into
+    // "pending review" (she had a plan but was told it's being checked).
+    try {
     // Her ended plans (Oct 2026): switched OFF, no longer deleted. Deleting
     // a plan also deleted (DB cascade) its diet plan, Day 7 review and
     // progress, and an ended trial plan was deleted here before its AI
@@ -144,21 +143,24 @@ async function applyPlanApproval(planImage, opts = {}) {
       if (trialPlan) await trialPlan.destroy().catch(() => {});
     }
 
-    // Update user status to active
-    if (image.User) {
-      image.User.status = true;
-      await image.User.save().catch(() => {});
+    } catch (e) {
+      console.error('[applyPlanApproval] follow-up after start (plan is active):', e.message);
     }
 
     // Notify user
     if (image.User?.deviceToken) {
-      const notif = opts.notify || {
+      const changeMsg = require('./packageChange').approvalMessage(started.kind, {
+        planTitle: image.Plan ? image.Plan.title : null,
+        expireDate: started.plan.expireDate,
+        carriedDays: started.carriedDays,
+      });
+      const notif = changeMsg || opts.notify || {
         title: 'Plan activated!',
         body: opts.approvalSource === 'auto'
               ? 'Payment verified — your FitHer plan is now active. Welcome back!'
               : 'Your payment has been approved. Enjoy the best services.',
       };
-      sendNotification([image.User.deviceToken], notif, { type: 'planActivated' }).catch((err) => {
+      sendNotification([image.User.deviceToken], notif, { type: 'planActivated', refresh: 'plan' }).catch((err) => {
         console.warn('notification send failed:', err.message);
       });
     }
@@ -171,7 +173,10 @@ async function applyPlanApproval(planImage, opts = {}) {
       approvedById: opts.approvedById || null,
     });
 
-    return { ok: true, userPlanId, extended };
+    // Dec 2026: her app reloads home now (socket), no pull-to-refresh.
+    require('./planChanged').planChanged(image.UserId, { reason: 'slipApproved' });
+
+    return { ok: true, userPlanId, extended, kind: started.kind };
   } catch (err) {
     console.error('applyPlanApproval error:', err);
     return { ok: false, error: err.message };

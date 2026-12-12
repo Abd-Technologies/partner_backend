@@ -59,7 +59,7 @@ function computeNextBookableDay(journey) {
  */
 function envTrialDays() {
   const n = parseInt(process.env.TRIAL_DAYS, 10);
-  if (!Number.isInteger(n)) return 3;
+  if (!Number.isInteger(n)) return 7;
   return Math.min(Math.max(n, 1), 14);
 }
 

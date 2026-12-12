@@ -10,7 +10,10 @@ const models = () => require("../models");
 
 function afterCommit(options, fn) {
   const run = () => Promise.resolve().then(fn).catch((e) => console.error("[crmHooks]", e.message));
-  const t = options && options.transaction;
+  let t = options && options.transaction;
+  // findOrCreate inside a transaction makes an inner one that never "commits";
+  // wait for the real one (trial starts never reached the CRM, Dec 2026).
+  while (t && t.parent) t = t.parent;
   if (t && typeof t.afterCommit === "function") t.afterCommit(run);
   else setImmediate(run);
 }
@@ -120,7 +123,8 @@ function planCreated(plan, options) {
       plan_id: plan.PlanId || null,
       plan_title: p ? p.title : null,
       started_at: plan.buyingDate || new Date(),
-      expires_at: plan.expireDate || null,
+      // The real trial length (her placeholder plan itself lives 90 days).
+      expires_at: new Date(ms(plan.buyingDate || Date.now()) + require("./trialState").getTrialDays() * 86400000),
     }, `plan-${plan.id}-trial-started`);
   });
 }
@@ -137,9 +141,10 @@ function planUpdated(plan, options) {
     }
   }
   if (plan.changed("planStatus") && ["expired", "cancelled"].includes(plan.planStatus)) {
-    if (plan.isTrial) {
-      if (plan.planStatus === "expired") events.push(["trial_ended", {}, `plan-${plan.id}-trial-ended`]);
-    } else {
+    // A trial's plan row is a 90 day placeholder, so its end means nothing;
+    // the CRM ends the trial itself, hourly (planSync endTrials).
+    // Cancelled, then its date passes: she was already told, not a second ending.
+    if (!plan.isTrial && plan.previous("planStatus") !== "cancelled") {
       events.push(["subscription_expired", { reason: plan.planStatus, expired_at: plan.expireDate || null, _checkOther: true },
         `plan-${plan.id}-${plan.planStatus}-${ms(plan.expireDate)}`]);
     }
@@ -153,6 +158,8 @@ function planUpdated(plan, options) {
       const { _checkOther, ...rest } = extra;
       // Old plan ran out but she renewed onto another one: not an ending.
       if (_checkOther && (await hasOtherPaidPlan(plan))) continue;
+      // The old "Free Trial" package ending is not a paid plan ending.
+      if (_checkOther && /^free trial$/i.test(String((p && p.title) || "").trim())) continue;
       await crm().emit(type, { ...who(user), plan_id: plan.PlanId || null, plan_title: p ? p.title : null, ...rest }, id);
     }
   });
@@ -167,6 +174,10 @@ async function purchased(row, img) {
       row.userPlanId ? UserPlan.findByPk(row.userPlanId, { attributes: ["id", "buyingDate", "expireDate"] }) : null,
     ]);
     if (!user) return;
+    // The currency she paid in ("AED"), not always rupees.
+    const { currency } = await require("./rupees")
+      .linkPrice({ PlanId: row.planId, PriceDurationId: img && img.PriceDurationId, listPrice: row.listPrice || row.amount })
+      .catch(() => ({ currency: "PKR" }));
     await crm().emit("subscription_started", {
       ...who(user),
       plan_id: row.planId || null,
@@ -174,10 +185,13 @@ async function purchased(row, img) {
       plan_type: row.planType || null,
       kind: row.kind, // new / renewal / upgrade / switch
       amount: row.amount || 0,
-      currency: "PKR",
+      currency,
       days: row.days || null,
       plan_duration_months: row.days ? Math.max(1, Math.round(row.days / 30)) : null,
       method: row.method || null,
+      // Why the price was lower: "Trial offer 20%", "campaign:<key>" or null.
+      discount_reason: (img && img.discountReason) || null,
+      list_price: row.listPrice || null,
       started_at: (up && up.buyingDate) || row.purchasedAt,
       expires_at: (up && up.expireDate) || null,
       sales_rep_partner_id: row.salesRepId || null,
@@ -187,10 +201,50 @@ async function purchased(row, img) {
   }
 }
 
-/** Slip / payment rejected by the team. */
-async function paymentRejected(img, adminId) {
+/**
+ * Dec 2026: she paid on her payment link (slip uploaded or online) — tell the
+ * CRM at once, before any plan starts, so it stops asking her to pay.
+ *   status: verified | verified_waiting_signup | pending_review
+ *   method: slip | directpay
+ */
+async function paymentLinkUpdate(link, img, { status, method = "slip" } = {}) {
   try {
-    if (!img || !img.UserId) return;
+    if (!link || !img) return;
+    await crm().emit("payment_link_update", {
+      app_user_id: img.UserId || link.UserId || null,
+      crm_lead_id: link.crmLeadId || null,
+      token: link.token,
+      phone: link.phone || null,
+      email: link.email || null,
+      status,
+      method,
+      amount: Number(link.paidAmount) || null,
+      currency: "PKR",
+      plan_id: link.PlanId || null,
+      price_duration_id: link.PriceDurationId || null,
+      offer_key: link.offerKey || null,
+      plan_image_id: img.id,
+    }, `paylink-${link.id}-${img.id}${method === "admin" ? "-approved" : ""}`);
+  } catch (e) {
+    console.error("[crmHooks] paymentLinkUpdate:", e.message);
+  }
+}
+
+/** Slip / payment rejected by the team. */
+async function paymentRejected(img, adminId, rejectReason = null) {
+  try {
+    if (!img) return;
+    if (!img.UserId) {
+      // No app account yet (payment page / WhatsApp): the CRM knows her by her link.
+      const link = img.magicPaymentLinkId ? await models().MagicPaymentLink.findByPk(img.magicPaymentLinkId) : null;
+      if (link) {
+        await crm().emit("payment_link_update", {
+          app_user_id: null, crm_lead_id: link.crmLeadId || null, token: link.token,
+          phone: link.phone || null, email: link.email || null, status: "rejected", reject_reason: rejectReason, method: "slip", plan_image_id: img.id,
+        }, `paylink-${link.id}-${img.id}-rejected`);
+      }
+      return;
+    }
     const { User, Plan } = models();
     const [user, p] = await Promise.all([
       User.findByPk(img.UserId, { attributes: ["id", "firstName", "lastName", "email", "phone", "userType"] }),
@@ -204,6 +258,7 @@ async function paymentRejected(img, adminId) {
       amount: img.paidAmount || Number(img.price) || null,
       currency: "PKR",
       reason: "slip_rejected",
+      reject_reason: rejectReason,
     }, `slip-${img.id}-rejected`);
   } catch (e) {
     console.error("[crmHooks] paymentRejected:", e.message);
@@ -222,7 +277,10 @@ function classAttended({ userId, slotId = null, attendedAt = new Date(), seconds
       const { User } = models();
       const u = await User.findOne({ where: { id: userId }, attributes: ["id", "email", "phone", "firstName", "lastName", "userType"], raw: true });
       if (!u || !isCustomer(u)) return;
-      const trialDone = journey ? ["day1AttendedAt", "day2AttendedAt", "day3AttendedAt"].filter((k) => journey[k]).length : null;
+      // Her real trial classes (the old day 1/2/3 fields are never filled now).
+      const { TrialJourney } = models();
+      const j = journey || (TrialJourney ? await TrialJourney.findOne({ where: { userId, convertedAt: null } }) : null);
+      const trialDone = j && j.startedAt ? await require("./trialClasses").countTrialClassesAttended(userId, j).catch(() => null) : null;
       const day = new Date(ms(attendedAt) + 5 * 3600 * 1000).toISOString().slice(0, 10);
       await crm().emit("class_attended", {
         ...who(u),
@@ -275,4 +333,11 @@ function dailyActive(user) {
   } catch (_) { /* never break a request over this */ }
 }
 
-module.exports = { userCreated, userUpdated, planCreated, planUpdated, purchased, paymentRejected, dailyActive, classAttended };
+/** Her trial gift started: Fiza and her rep may now talk about it. */
+function trialGift(user, offer, text) {
+  crm().emit("trial_gift", {
+    ...who(user), percent: offer.percent, ends_at: offer.expiresAt, text,
+  }, `trial-gift-${offer.id}`).catch((e) => console.error("[crmHooks] trialGift:", e.message));
+}
+
+module.exports = { trialGift, userCreated, userUpdated, planCreated, planUpdated, purchased, paymentRejected, paymentLinkUpdate, dailyActive, classAttended };

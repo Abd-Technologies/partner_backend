@@ -17,6 +17,9 @@ module.exports = (sequelize, DataTypes) => {
       branch: { type: DataTypes.STRING(200), allowNull: true },
       swift: { type: DataTypes.STRING(20), allowNull: true },
       note: { type: DataTypes.STRING(255), allowNull: true },
+      // Dec 2026: whose accounts these are. ISO country code + currency.
+      countryCode: { type: DataTypes.STRING(2), allowNull: false, defaultValue: "PK" },
+      currency: { type: DataTypes.STRING(3), allowNull: false, defaultValue: "PKR" },
       active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
       sortOrder: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
       updatedBy: { type: DataTypes.INTEGER, allowNull: true },

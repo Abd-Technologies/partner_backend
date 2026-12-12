@@ -519,7 +519,11 @@ async function runTrialPushes() {
   for (const j of journeys) {
     try {
       const ctx = await contextFor(j.userId);
-      if (!ctx || !ctx.user.deviceToken) continue;
+      if (!ctx) continue;
+      // Her last day: the gift is hers from now, push or no push.
+      const last = kindFor(ctx) === 'lastDay';
+      const gift = last ? await require('./trialGift').ensure(ctx.userId).catch((e) => console.error('[trialGift]', ctx.userId, e.message)) : null;
+      if (!ctx.user.deviceToken) continue;
       const now = moment().tz(ctx.tz);
       const hour = now.hour();
       if (hour >= PUSH_UNTIL_HOUR) continue;
@@ -551,6 +555,9 @@ async function runTrialPushes() {
       const kind = kindFor(ctx);
       if (!kind || !PUSH[kind] || hour < PUSH[kind].hour) continue;
       if (kind === 'ended' && moment().diff(moment(ctx.window.endsAt), 'hours', true) > 48) continue;
+      // Dec 2026: she paid and her slip is waiting for admin: no "trial ends
+      // today" / "trial ended". Not marked as sent, so a rejected slip still gets it.
+      if ((kind === 'lastDay' || kind === 'ended') && (await require('./renewalReminders').hasPendingPayment(ctx.userId))) continue;
       const row = await rowFor(ctx, kind, true);
       if (row.completedAt || (row.metadata && row.metadata.pushedAt)) continue;
       if (!(await claim(dailyKey, 86400 * 2))) continue;
@@ -558,7 +565,10 @@ async function runTrialPushes() {
       const d = await common(ctx);
       const missed = kind !== 'ended' && (await missedYesterday(ctx).catch(() => false));
       const pref = missed ? await preferredTime(ctx.userId) : { time: null };
-      const copy = copyFor(kind, d, { missed, time: pref.time });
+      const giftLive = gift && !gift.redeemedAt && new Date(gift.expiresAt) > new Date();
+      const copy = kind === 'lastDay' && giftLive
+        ? { title: `A gift for you${d.name ? `, ${d.name}` : ''} 🎁`, body: 'You finished your free trial. Open to see your surprise.' }
+        : copyFor(kind, d, { missed, time: pref.time });
       if (!copy) continue;
       await sendOne(ctx.user, copy, { type: 'trialMoment', kind });
       sent++;
@@ -581,13 +591,15 @@ async function runTrialPushes() {
     const { hasRealPaidPlan } = require('./trialOffer');
     for (const o of offers) {
       try {
+        // Dec 2026: slip waiting for admin (often paid with this gift): no "gift ends today".
+        if (await require('./renewalReminders').hasPendingPayment(o.userId)) continue;
         o.reminderSentAt = new Date();
         await o.save();
         const user = await User.findByPk(o.userId, { attributes: ['deviceToken'] });
         if (!user || !user.deviceToken || (await hasRealPaidPlan(o.userId))) continue;
         await sendOne(
           user,
-          { title: `Your ${o.percent}% ends tonight`, body: 'Keep your plan going at the trial price.' },
+          { title: `Your ${o.percent}% gift ends today`, body: 'Keep your plan going at your gift price.' },
           { type: 'trialOfferReminder' }
         );
         sent++;

@@ -49,6 +49,26 @@ io.on("connection", (socket) => {
     }
   });
 
+  // Her own room (Dec 2026): the app sends joinUser { accessToken } after
+  // login / reconnect, and gets "planChanged" when a slip is approved or a
+  // plan is assigned (helper/planChanged.js). The token is checked, so
+  // nobody can listen to another woman's room.
+  socket.on("joinUser", async (data) => {
+    try {
+      const token = (data && (data.accessToken || data.token)) ||
+        (socket.handshake && socket.handshake.auth && socket.handshake.auth.accessToken);
+      const { verifyAccess } = require("./helper/authToken");
+      const { payload } = await verifyAccess(token);
+      for (const room of socket.rooms) {
+        if (room.startsWith("user_") && room !== `user_${payload.id}`) socket.leave(room);
+      }
+      socket.join(`user_${payload.id}`);
+      socket.emit("joinedUser", { ok: true });
+    } catch (e) {
+      socket.emit("joinedUser", { ok: false });
+    }
+  });
+
   socket.on("getSlot", async (data) => {
     console.log(`📥 Received 'getSlot' request from ${socket.id} with data:`, data);
 
@@ -78,6 +98,8 @@ io.on("connection", (socket) => {
 
     return io;
   },
+// Like getIO, but returns null instead of throwing (worker process).
+getIOSafe: () => io || null,
 getIO: () => {
   if (!io) {
     console.error("❌ Socket.io not initialized!");

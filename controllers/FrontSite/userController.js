@@ -205,8 +205,12 @@ async function forget_password(req, res) {
 
     if (check) {
       const OTP = await otpStore.issue(email);
-      // Send OTP via mail
-      sentOtpMail("OTP For FitHer", `Your OTP for password reset is ${OTP}`, check.email);
+      // Send OTP via mail. Wait for it: before Dec 2026 this was fire and
+      // forget, so a failed SMTP send still told the app "we sent a code".
+      const sent = await sentOtpMail("OTP For FitHer", `Your OTP for password reset is ${OTP}`, check.email);
+      if (!sent) {
+        return res.json(ApiResponse("0", "We couldn't send the email right now. Please try again in a few minutes.", {}));
+      }
     }
     return res.json(ApiResponse("1", otpStore.GENERIC_SENT, { email: email }));
   } catch (error) {
@@ -369,7 +373,7 @@ async function get_user_plans(req, res) {
 
 async function home(req, res) {
 
-  const plans = await Plan.findAll({ order: Sequelize.literal('RAND()'), limit: 6, });
+  const plans = await Plan.findAll({ where: { showInApp: true }, order: Sequelize.literal('RAND()'), limit: 6, });
   const data = {
     "plans": plans
   }
@@ -385,7 +389,7 @@ async function all_services(req, res) {
 
 async function all_plans(req, res) {
   const cateogry = await Category.findOne({ where: { title: "Plans" } });
-  const plans = await Plan.findAll({ where: [{ status: true }, { CategoryId: cateogry.id }] });
+  const plans = await Plan.findAll({ where: [{ status: true }, { showInApp: true }, { CategoryId: cateogry.id }] });
   const response = ApiResponse("1", "All Plans", plans);
   return res.json(response);
 }
@@ -404,7 +408,7 @@ async function workout(req, res) {
   if (categoryIds.length > 0) or.push({ CategoryId: { [Op.in]: categoryIds } });
 
   const plans = await Plan.findAll({
-    where: { status: true, [Op.or]: or },
+    where: { status: true, showInApp: true, [Op.or]: or },
     include: { model: Time },
   });
   const response = ApiResponse("1", "All Plans", plans);

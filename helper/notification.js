@@ -82,6 +82,12 @@ const PREF_BY_TYPE = {
   announcement:           null,
   escalation:             null,
   planExpiring:           null,
+  planEndsTomorrow:       null, // helper/renewalReminders.js (Dec 2026)
+  planEndsToday:          null,
+  graceDay1:              null,
+  graceDay8:              null,
+  graceLastDay:           null, // last day of the 10 day grace (helper/notifications/lifecycle.js)
+  renewalRecap:           null, // "your results" before renewal (helper/renewalRecap.js)
 
   // ── Re-engagement / lifecycle (morningNudge + weeklyCheckin) ─────────
   ...REENGAGEMENT_PREF_BY_TYPE,
@@ -156,6 +162,7 @@ const IGNORE_QUIET = new Set([
   'consultationReminder', 'appointmentStarted', 'appointmentDietitianLate', 'appointmentNoShowCanceled',
   // Nov 2026: Luna's 8 PM check-in is essential (her own evening, daily).
   'lunaDaily',
+  'testPush', // the portal's test button
 ]);
 
 const DROP_IF_QUIET = new Set([
@@ -182,16 +189,39 @@ function quietEndsAt(pref, tz) {
 // Everything else is ESSENTIAL and never counted: classes, consultations,
 // payment & plan, diet plan ready, support replies, chat, app update,
 // announcements, health form, daily log reminder.
-const NUDGE_DAILY_MAX = 3;
+// Dec 2026: one marketing push a day (trial, renewal, win back). Service
+// messages (class / consultation / payment / dietitian) are not nudges.
+const NUDGE_DAILY_MAX = 1;
 const NUDGE_RELEASE_HOUR = 10;
+// Dec 2026 review: never counted, part of the service / her health:
+// weekly check-in (the paid plan's check-in with her dietitian) and
+// period late (out of date if held a day).
+const NOT_NUDGE = new Set(['weeklyCheckin', 'periodLate']);
 const NUDGE_TYPES = new Set([
-  'weeklyCheckin',        // weekly / Day 7 / halfway / end-of-plan check-in
   'popupReminder',        // follow-up booking, renew plan
+  'planExpiring',         // admin's "Plan expiring soon" button (sales, Dec 2026)
+  'finishSignup',         // finish setting up (a nudge, Dec 2026)
   'trialLastDay',         // last day of free trial
   'trialOfferReminder',   // offer ending (switched off for now)
   'symptomCheckReminder', // monthly PCOS / thyroid check
-  ...Object.keys(REENGAGEMENT_PREF_BY_TYPE), // win-back & lifecycle
+  'trialMoment',          // free-trial moments (Day 2/3/4, ended)
+  'planEndsTomorrow',     // renewal reminders (helper/renewalReminders.js)
+  'planEndsToday',
+  'graceDay1',            // grace period after a paid plan ends
+  'graceDay8',
+  'graceLastDay',
+  'renewalRecap',         // "your results" recap in the last week (helper/renewalRecap.js)
+  ...Object.keys(REENGAGEMENT_PREF_BY_TYPE).filter((t) => !NOT_NUDGE.has(t)), // win-back & lifecycle
 ]);
+// Dec 2026: some trial moments are essential (kind in data).
+const ESSENTIAL_TRIAL_MOMENTS = new Set(['progress']);
+function isNudge(type, data) {
+  if (type === 'trialMoment' && ESSENTIAL_TRIAL_MOMENTS.has(String((data && data.kind) || ''))) return false;
+  return NUDGE_TYPES.has(type);
+}
+// Deadline nudges: always sent (counted as that day's one), because held
+// to tomorrow they would be wrong ("ends tomorrow" on the last day).
+const NUDGE_ALWAYS = new Set(['planEndsTomorrow', 'planEndsToday', 'graceDay8', 'graceLastDay', 'trialLastDay']);
 
 function nudgeTomorrowAt(tz) {
   return moment().tz(tz || DEFAULT_TZ).add(1, 'day')
@@ -202,7 +232,7 @@ function nudgeTomorrowAt(tz) {
  * Splits tokens into the ones under today's nudge limit and the ones lined
  * up for tomorrow. Staff and unknown tokens are never limited. Fail-open.
  */
-async function applyNudgeLimit(tokens) {
+async function applyNudgeLimit(tokens, always = false) {
   if (!tokens.length) return { now: tokens, later: [] };
   const users = await User.findAll({
     where: { deviceToken: { [Op.in]: tokens } },
@@ -218,7 +248,7 @@ async function applyNudgeLimit(tokens) {
       const key = `nudge:${u.id}:${day}`;
       const n = await r.incr(key);
       if (n === 1) await r.expire(key, 2 * 24 * 3600);
-      if (n > NUDGE_DAILY_MAX) {
+      if (n > NUDGE_DAILY_MAX && !always) {
         await r.decr(key);
         blocked.add(u.deviceToken);
         later.push({ token: u.deviceToken, releaseAt: nudgeTomorrowAt(u.timeZone) });
@@ -379,9 +409,9 @@ async function sendNotification(deviceTokens, notification, data = {}) {
       console.error('[notification] quiet-hours check failed:', e.message);
     }
 
-    // Daily nudge limit: over 3 today → lined up for tomorrow.
-    if (NUDGE_TYPES.has(type) && eligibleTokens.length) try {
-      const lim = await applyNudgeLimit(eligibleTokens);
+    // Daily nudge limit: over 1 today → lined up for tomorrow.
+    if (isNudge(type, data) && eligibleTokens.length) try {
+      const lim = await applyNudgeLimit(eligibleTokens, NUDGE_ALWAYS.has(type));
       eligibleTokens = lim.now;
       if (lim.later.length) {
         // Last trial day / offer ending would be out of date tomorrow.

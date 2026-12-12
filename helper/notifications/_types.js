@@ -56,9 +56,20 @@ const REENGAGEMENT_TYPES = {
   trialJourneyChurnMid:      { prefKey: 'morningNudge', channel: 'trialJourneyChurned' },
   trialJourneyChurnLate:     { prefKey: 'morningNudge', channel: 'trialJourneyChurned' },
 
+  // Trial ended, not bought — ONE ladder (Dec 2026, trialEnded.js). Replaces
+  // the trialChurned and trialJourneyChurned channels above (kept here so
+  // their old rows still resolve).
+  trialChurnWhy:       { prefKey: 'morningNudge', channel: 'trialEnded' },
+  trialChurnValue:     { prefKey: 'morningNudge', channel: 'trialEnded' },
+  trialChurnStart:     { prefKey: 'morningNudge', channel: 'trialEnded' },
+  trialChurnLast:      { prefKey: 'morningNudge', channel: 'trialEnded' },
+
   // Weekly check-in reminder — Sunday 19:00 PKT
   // Gated by its own weeklyCheckin pref column, independent of morningNudge.
   weeklyCheckin:       { prefKey: 'weeklyCheckin', channel: 'weeklyCheckin' },
+
+  // Period late — 3rd day past her cycle length, once per cycle (Dec 2026)
+  periodLate:          { prefKey: 'morningNudge', channel: 'periodLate' },
 };
 
 /**

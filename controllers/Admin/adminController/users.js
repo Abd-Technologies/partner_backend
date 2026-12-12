@@ -433,6 +433,7 @@ async function addUser(req, res) {
         userPlan.price = pl.price;
         userPlan.status = 1;
         await userPlan.save();
+        require("../../../helper/mailer").planActive(user.id, { plan: pl.title, until: userPlan.expireDate });
       }
     }
 
@@ -629,9 +630,16 @@ async function userHome(req, res) {
       : null;
 
     // Fetch user plans and associated plans
+    // Dec 2026: only rows that are still hers (status on), newest end first.
+    // Every renewal / switch opens a NEW row and switches the old one off
+    // (helper/packageChange.js); both came back here in no set order, so
+    // the app could show the old row (0 days left = unpaid home) until a
+    // later refresh. Ended plans she hasn't replaced keep status on, so the
+    // "plan expired, renew" card still gets them.
     const plans = await UserPlan.findAll({
-      where: { userId: userId },
-      attributes: ["id", "buyingDate", "expireDate", "durationIdPlan", "price"],
+      where: { userId: userId, status: true },
+      order: [["expireDate", "DESC"], ["id", "DESC"]],
+      attributes: ["id", "buyingDate", "expireDate", "durationIdPlan", "price", "isTrial"],
       include: {
         model: Plan,
         attributes: [
@@ -759,6 +767,7 @@ async function userHome(req, res) {
           CategoryId: plan?.Plan?.CategoryId,
           buyingDate: plan?.buyingDate,
           expireDate: plan?.expireDate,
+          _isTrial: !!plan?.isTrial,
           //  priceData
         };
       })
@@ -768,6 +777,15 @@ async function userHome(req, res) {
 
     // filter(Boolean) removes both null and undefined — the mapper can return either
     planData = planData.filter(Boolean);
+
+    // Dec 2026: once she has a live paid plan, her trial rows (the 90-day
+    // "System — Trial Auto Diet Plan" row, Free Trial) are not her plan any
+    // more; leave them out so the paid plan is the one the app shows.
+    const isTrialRow = (p) => p._isTrial || /trial/i.test(String(p.title || ""));
+    if (planData.some((p) => !isTrialRow(p) && p.remainingDays > 0)) {
+      planData = planData.filter((p) => !isTrialRow(p));
+    }
+    planData = planData.map(({ _isTrial, ...p }) => p);
 
 
     // const freeTrialPlan = plans.find((plan) => plan?.Plan?.title === "Free Trial");

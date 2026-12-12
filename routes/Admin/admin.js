@@ -379,6 +379,8 @@ router.post("/updatePassword", validateToken, selfOrStaff("body.userId", ["Admin
 router.post("/guestLogin", loginLimit, asyncMiddleware(adminController.guestLogin));
 router.get("/getGuest", validateToken, requireAdmin, asyncMiddleware(adminController.getGuest));
 router.post("/approvedImage", validateToken, requireAdmin, asyncMiddleware(adminController.approvedImage));
+// Dec 2026: "Show in app" switch per package (portal).
+router.post("/plan_visibility", validateToken, requireAdmin, asyncMiddleware(adminController.set_plan_visibility));
 router.post(
   "/sendNotification_to_all_users",
   requireRole("Admin"),
@@ -597,12 +599,23 @@ const growth = require("../../controllers/Admin/growthController");
   router.get("/payment-accounts", validateToken, asyncMiddleware(pac.listAll));
   router.post("/payment-accounts", validateToken, asyncMiddleware(pac.create));
   router.post("/payment-accounts/:id", validateToken, asyncMiddleware(pac.update));
+  // Payment link button in the app (admin switch). helper/paymentLinkSetting.js
+  const plc = require("../../controllers/Admin/paymentLinkController");
+  router.get("/payment-link", validateToken, asyncMiddleware(plc.get));
+  router.post("/payment-link", validateToken, asyncMiddleware(plc.save));
 }
 // AI-approved payments the admin confirms within 48 h (helper/paymentVerify.js).
 {
   const pcc = require("../../controllers/Admin/paymentCheckController");
   router.get("/payment-checks", validateToken, asyncMiddleware(pcc.list));
   router.post("/payment-checks/:id", validateToken, asyncMiddleware(pcc.decide));
+}
+// Are emails and notifications going out? (portal screen, Dec 2026)
+{
+  const mc = require("../../controllers/Admin/messageCheckController");
+  router.get("/messages/status", validateToken, requireAdmin, asyncMiddleware(mc.status));
+  router.get("/messages", validateToken, requireAdmin, asyncMiddleware(mc.list));
+  router.post("/messages/test", validateToken, requireAdmin, asyncMiddleware(mc.test));
 }
 // Engagement (Nov 2026): insights, period, weekly progress, community. Cached 10 min.
 router.get("/engagement", validateToken, require("../../controllers/Admin/engagementController").engagement);
@@ -613,6 +626,7 @@ router.get("/growth/revenue", validateToken, growth.revenue);
 router.get("/growth/retention", validateToken, growth.retention);
 router.get("/growth/list/:key", validateToken, growth.list);
 router.get("/growth/trends", validateToken, growth.trends);
+router.get("/growth/journey", validateToken, growth.journey); // user journey, day by day
 // Symptom check results for staff (dietitian client profile / admin).
 router.get("/healthScreening/:userId", validateAdmin, require("../../helper/dietitianScope").ownClientOnly("userId"), asyncMiddleware(require("../../controllers/FrontSite/userController").staff_health_screening));
 router.get('/trainerClass/:slotId', validateToken, asyncMiddleware(classLinkController.trainerClass));

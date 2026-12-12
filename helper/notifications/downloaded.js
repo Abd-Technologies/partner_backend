@@ -28,33 +28,38 @@ const { User } = require('../../models');
 const sendNotification = require('../notification');
 const { recentlySent, getPaidPlanUserIds, getTrialJourneyUserIds } = require('./_shared');
 
+// Dec 2026: four different reasons instead of one repeated line ("we build
+// your plan in 1 minute" x4). Only true claims; the trial length is read live.
+const trialDays = () => {
+  try { return require('../trialState').getTrialDays(); } catch (_) { return 7; }
+};
 const DAY_BUCKETS = [
   {
     minDay: 2,
     maxDay: 6,
-    title:  "See what's inside Fit Her ✨",
-    body:   'Your free trial is waiting. Answer a few questions and we build your plan in about 1 minute.',
+    title:  () => 'Your free trial is ready',
+    body:   () => `${trialDays()} days of live classes with women trainers and a diet plan built around your goal. Setting it up takes 1 minute.`,
     screen: 'trial',
   },
   {
     minDay: 7,
     maxDay: 13,
-    title:  "It's been a week 🌱",
-    body:   "You joined Fit Her 7 days ago. Your free trial is still here, and we'll build your plan in 1 minute.",
+    title:  () => 'Work out from home, at your time',
+    body:   () => 'Live classes run at several times through the day, so you can join from home when it suits you. Start with the free trial.',
     screen: 'trial',
   },
   {
     minDay: 14,
     maxDay: 20,
-    title:  'Your free trial is still here 💪',
-    body:   "Workouts and meals that follow your cycle, not fight it. Start free and we'll build your plan in 1 minute.",
+    title:  () => 'A diet plan made from your own food',
+    body:   () => `Your plan is built around the food you already eat at home, not a list of things to buy. Try it free for ${trialDays()} days.`,
     screen: 'trial',
   },
   {
     minDay: 21,
     maxDay: 30,
-    title:  'One last nudge from us 💚',
-    body:   "We won't keep asking — but your free trial is still here whenever you're ready.",
+    title:  () => 'Your free trial is still open',
+    body:   () => `We won't keep reminding you. Whenever you're ready, your ${trialDays()}-day free trial starts in 1 minute.`,
     screen: 'trial',
   },
 ];
@@ -99,7 +104,7 @@ async function sendDownloadedUserNudges() {
 
       await sendNotification(
         [user.deviceToken],
-        { title: bucket.title, body: bucket.body },
+        { title: bucket.title(), body: bucket.body() },
         { type: 'downloadNudge', screen: bucket.screen },
       );
       results.sent++;

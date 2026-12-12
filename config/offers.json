@@ -1,5 +1,5 @@
 {
-  "_help": "Campaign offer pages: https://backend.thefither.com/offer/<key>. Edit and save; the page picks changes up within a minute, no restart. STATIC MODE: while \"static\" is present the page uses the prices, classes and trainers typed below and never reads the database. Delete the whole \"static\" block to go back to live app prices and the live timetable. In static.plans, \"was\" is the normal app price and \"now\" is the campaign price (leave \"now\" out for no discount on that length). classes/trainers: type your real class times and trainer names; while classes is empty the timetable section is hidden. stats: leave a value null and the page reads the REAL number from the app database (women who trained live this week, the class rating); type a number only to override it. A number is hidden when it is too small to impress, or when the database cannot be read. endsAt: when the timer runs out (Pakistan time). After that the page shows normal prices. heroImage: a photo URL or server path (e.g. public/images/hero.jpg) for the top of the page. showResults: true shows the \"Real women, real results\" section (images from the Testimonials table); false hides it. features: [icon, title, text]; icon is one of class, diet, consult, progress, cycle, community (or any emoji). classes[].bestFor: the cycle phases the class suits, e.g. \"Menstrual · Luteal\". holdHours: how many hours you actually hold her slot after she taps (shown on the confirmation; set 0 to claim no hold). slotsLeft: a number shows \"Only N slots left at this price\"; null hides it. appShots: screens of the app, shown as a swipeable row; src is a path under public/ or a full URL.",
+  "_help": "Campaign offer pages: https://backend.thefither.com/offer/<key>. Edit and save; the page picks changes up within a minute, no restart. STATIC PARTS (Dec 2026): static.plans = typed prices (removed, so the page shows the app's live prices, the same ones payment links are checked against); static.classes / static.trainers = typed timetable; static.stats = typed numbers. Each part is used only while it is present. Delete the whole \"static\" block to go back to live app prices and the live timetable. In static.plans, \"was\" is the normal app price and \"now\" is the campaign price (leave \"now\" out for no discount on that length). classes/trainers: type your real class times and trainer names; while classes is empty the timetable section is hidden. stats: leave a value null and the page reads the REAL number from the app database (women who trained live this week, the class rating); type a number only to override it. A number is hidden when it is too small to impress, or when the database cannot be read. endsAt: when the timer runs out (Pakistan time). After that the page shows normal prices. heroImage: a photo URL or server path (e.g. public/images/hero.jpg) for the top of the page. showResults: true shows the \"Real women, real results\" section (images from the Testimonials table); false hides it. features: [icon, title, text]; icon is one of class, diet, consult, progress, cycle, community (or any emoji). classes[].bestFor: the cycle phases the class suits, e.g. \"Menstrual · Luteal\". holdHours: how many hours you actually hold her slot after she taps (shown on the confirmation; set 0 to claim no hold). slotsLeft: a number shows \"Only N slots left at this price\"; null hides it. appShots: screens of the app, shown as a swipeable row; src is a path under public/ or a full URL.",
   "reactivation": {
     "active": true,
     "title": "Our best rate is back",
@@ -25,41 +25,6 @@
     "slotsLeft": null,
     "static": {
       "currency": "PKR",
-      "plans": [
-        {
-          "title": "Workout + Diet (Irum)",
-          "packages": [
-            {
-              "months": 3,
-              "was": 9000,
-              "now": 6000
-            },
-            {
-              "months": 6,
-              "was": 18000,
-              "now": 8000
-            }
-          ]
-        },
-        {
-          "title": "Workout + Diet (Asma)",
-          "packages": [
-            {
-              "months": 1,
-              "was": 3700
-            },
-            {
-              "months": 2,
-              "was": 6000
-            },
-            {
-              "months": 3,
-              "was": 8000,
-              "now": 6000
-            }
-          ]
-        }
-      ],
       "stats": {
         "womenThisWeek": 180,
         "rating": 4.7,

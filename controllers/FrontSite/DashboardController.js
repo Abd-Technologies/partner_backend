@@ -96,18 +96,36 @@ async function buildUserBlock(userRow) {
   return { firstName, initial, mainGoal: userRow.mainGoal || null };
 }
 
+const STALE_AFTER_LATE_DAYS = 8;
+
 async function buildCycleAndPhase(userId) {
   const row = await UserCycleData.findOne({ where: { userId } });
   if (!row || !row.lastPeriodDate || row.dataProvided !== 1) {
     return { cycle: null, phase: null };
   }
-  const info = CyclePhase.calculate({
+  let info = CyclePhase.calculate({
     lastPeriodDate: row.lastPeriodDate,
     averageCycleLength: row.averageCycleLength || 28,
   });
   if (!info) return { cycle: null, phase: null };
 
   const length = row.averageCycleLength || 28;
+  // Dec 2026 (Han): date 8+ days past her cycle → keep her phase going
+  // from the date she gave, repeating her cycle length (e.g. day 42 of a
+  // 30-day cycle = day 12 of the next one).
+  if (info.cycleDay - length >= STALE_AFTER_LATE_DAYS) {
+    const cyclesPassed = Math.floor((info.cycleDay - 1) / length);
+    const shifted = new Date(row.lastPeriodDate);
+    shifted.setDate(shifted.getDate() + cyclesPassed * length);
+    info = CyclePhase.calculate({ lastPeriodDate: shifted, averageCycleLength: length }) || info;
+  }
+  // Dec 2026: 8+ days past her cycle length, her date is too old to trust.
+  // No phase or day at all; the app asks "When did your last period start?"
+  // It clears itself once she logs a new date (her day restarts at 1).
+  const daysLate = Math.max(0, info.cycleDay - length);
+  if (daysLate >= STALE_AFTER_LATE_DAYS) {
+    return { cycle: null, phase: null, stale: true, lastPeriodDate: row.lastPeriodDate };
+  }
   const periodInDays = Math.max(0, length - info.cycleDay);
 
   const cycle = {
@@ -256,7 +274,7 @@ function slotMomentOnUtcDate(parts, utcMomentDay) {
 /** Trial user, class started more than the join window ago, she hasn't joined it today. */
 async function trialWindowPassed(userId, slot, todayUtc, nowUtc) {
   const { TrialJourney, UserPlan, Plan, ClassPresence: CP } = require("../../models");
-  const { getTrialDays, getJoinWindowMinutes } = require("../../helper/trialState");
+  const { getTrialDays } = require("../../helper/trialState");
   const { activeUserPlanWhere } = require("../../helper/activePackage");
   if (!TrialJourney) return false;
   const journey = await TrialJourney.findOne({
@@ -273,7 +291,8 @@ async function trialWindowPassed(userId, slot, todayUtc, nowUtc) {
   const p = parseSlotTimeParts(slot.start);
   if (!p) return false;
   const startUtc = slotMomentOnUtcDate(p, todayUtc);
-  if (nowUtc.diff(startUtc, "minutes", true) <= getJoinWindowMinutes()) return false;
+  const deadline = await require("../../helper/trialJoinWindow").joinDeadline(slot, startUtc);
+  if (nowUtc.isSameOrBefore(deadline)) return false;
   const joined = await CP.findOne({
     where: { userId, slotId: slot.id, joinedAt: { [Op.gte]: moment.tz("Asia/Karachi").startOf("day").toDate() } },
     attributes: ["id"],
@@ -420,7 +439,14 @@ async function buildLiveAndComingUp(userTz, userId = null) {
     let participantCount = null;
     try {
       participantCount = await ClassPresence.count({
-        where: { slotId: liveSlot.id, leftAt: { [Op.is]: null } },
+        where: {
+          slotId: liveSlot.id,
+          joinedAt: { [Op.gte]: new Date(Date.now() - 6 * 3600000) },
+          [Op.or]: [
+            { leftAt: { [Op.is]: null } },
+            { source: "zoom_live", lastSeenAt: { [Op.gte]: new Date(Date.now() - 120000) } },
+          ],
+        },
       });
     } catch (err) {
       console.error(
@@ -455,7 +481,8 @@ async function buildLiveAndComingUp(userTz, userId = null) {
       level: liveSlot.level || null,
       participantCount,
       elapsedMinutes: null,
-      startedAtUtc: null,
+      // When the trainer started it (trial join minutes count from here).
+      startedAtUtc: require("../../helper/trialJoinWindow").liveStartIso(liveSlot),
       status: liveSlot.status,
       trainerLink: liveSlot.trainerLink || null,
       start: localStart,
@@ -534,6 +561,14 @@ async function buildLiveAndComingUp(userTz, userId = null) {
   upcoming.sort((a, b) => a._sortKey - b._sortKey);
   const collected = upcoming.slice(0, 3).map(({ _sortKey, ...rest }) => rest);
 
+  // No plan and no running trial: the Zoom room is never sent.
+  if (userId && (live?.trainerLink || collected.some((x) => x.trainerLink))) {
+    const access = require("../../helper/classAccess");
+    if (await access.linkLocked(userId)) {
+      if (live && live.trainerLink) live.trainerLink = access.LOCKED;
+      for (const x of collected) if (x.trainerLink) x.trainerLink = access.LOCKED;
+    }
+  }
   return { live, comingUp: collected };
 }
 
@@ -606,10 +641,14 @@ async function buildStats(userId) {
   // Same rule as the Profile stats (helper/attendanceStats.js), so Home
   // and Profile always show the same number (Oct 2026).
   let workoutsThisWeek = 0;
+  // Dec 2026: the actual dates (YYYY-MM-DD, PKT) too, for the "My plan"
+  // card's Mon-Sun dots on Home. Same rule as workoutsThisWeek.
+  let attendedDaysThisWeek = [];
   try {
     const monday = moment.tz("Asia/Karachi").startOf("isoWeek").format("YYYY-MM-DD");
     const days = await require("../../helper/attendanceStats").attendedDays(userId, 8);
-    workoutsThisWeek = [...days].filter((d) => d >= monday).length;
+    attendedDaysThisWeek = [...days].filter((d) => d >= monday).sort();
+    workoutsThisWeek = attendedDaysThisWeek.length;
   } catch (err) {
     console.error("DashboardController.buildStats workouts:", err);
   }
@@ -670,6 +709,7 @@ async function buildStats(userId) {
 
   return {
     workoutsThisWeek,
+    attendedDaysThisWeek,
     weightDeltaKgThisWeek,
     caloriesRemaining: null,
     dailyKcalBudget,
@@ -742,6 +782,9 @@ async function getDashboard(req, res) {
 
   const cycle = cycleAndPhase ? cycleAndPhase.cycle : null;
   const phase = cycleAndPhase ? cycleAndPhase.phase : null;
+  const cycleStale = !!(cycleAndPhase && cycleAndPhase.stale);
+  // The old date, so the app can say "last logged 25 Oct, 42 days ago".
+  const cycleStaleSince = cycleStale ? cycleAndPhase.lastPeriodDate : null;
   const live = liveAndComingUp ? liveAndComingUp.live : null;
   const comingUp = liveAndComingUp ? liveAndComingUp.comingUp : [];
 
@@ -772,6 +815,8 @@ async function getDashboard(req, res) {
   const data = {
     user: userBlock,
     cycle,
+    cycleStale,
+    cycleStaleSince,
     goal,
     live,
     comingUp,
@@ -796,4 +841,94 @@ async function getDashboard(req, res) {
   return res.json(ApiResponse("1", "Dashboard", data));
 }
 
-module.exports = { getDashboard, buildLiveAndComingUp }; // export: scripts/diag_home_classes.js
+// ───────── Luna chat snapshot (Dec 2026) ──────────────────────────────────
+// A few plain lines about her today, sent with each in-app chat message so
+// Luna (CRM, fizaChat.routes appJourney) can answer from her own data.
+// Same builders as Home, so Luna and Home always agree. Never throws.
+const MOOD_NAMES = { 1: "great", 2: "tired", 3: "sore", 4: "energetic", 5: "stressed" };
+
+// Her plan right now, from this backend (the source of truth). The CRM's own
+// subscription field can lag behind, so this line wins.
+async function planStatusLine(userId) {
+  const { UserPlan, Plan, TrialJourney } = require("../../models");
+  const isReal = (t) => { const s = String(t || "").trim().toLowerCase(); return s && !s.includes("trial") && !s.startsWith("system"); };
+  const now = new Date();
+  const rows = await UserPlan.findAll({
+    where: { userId, isTrial: { [Op.not]: true } },
+    include: [{ model: Plan, attributes: ["title"] }],
+    attributes: ["expireDate", "cancelledAt", "status", "isFrozen"].filter((a) => UserPlan.rawAttributes[a]),
+  });
+  const paid = rows.filter((r) => r.Plan && isReal(r.Plan.title));
+  const live = paid
+    .filter((r) => r.status && !r.cancelledAt && r.expireDate && new Date(r.expireDate) > now)
+    .sort((a, b) => new Date(b.expireDate) - new Date(a.expireDate))[0];
+  if (live) {
+    const left = Math.ceil((new Date(live.expireDate) - now) / 86400000);
+    return `Plan: PAID member on "${live.Plan.title}", ${left} days left.`;
+  }
+  try {
+    const { getTrialDays } = require("../../helper/trialState");
+    const j = TrialJourney && await TrialJourney.findOne({
+      where: { userId, convertedAt: null, startedAt: { [Op.gte]: moment().subtract(getTrialDays(), "days").toDate() } },
+      attributes: ["id"],
+    });
+    if (j) return "Plan: on the FREE TRIAL right now (no paid plan).";
+  } catch (_) { /* no trial table */ }
+  const ended = paid
+    .map((r) => ({ r, end: new Date(r.cancelledAt || r.expireDate || 0) }))
+    .filter((x) => x.end <= now)
+    .sort((a, b) => b.end - a.end)[0];
+  if (ended) {
+    return `Plan: her paid plan "${ended.r.Plan.title}" ENDED on ${moment(ended.end).tz(DEFAULT_TIMEZONE).format("D MMM YYYY")}. No plan running now.`;
+  }
+  return "Plan: she has never had a paid plan.";
+}
+
+async function buildChatSnapshot(userId) {
+  try {
+    const { UserPlan, PlanImage } = require("../../models");
+    const userRow = await User.findOne({ where: { id: userId }, attributes: ["id", "timeZone"] });
+    const tz = (userRow && userRow.timeZone) || DEFAULT_TIMEZONE;
+    const [cp, lc, chk, hyd, sleep, stats, streak, plan, pending] = await Promise.all([
+      buildCycleAndPhase(userId).catch(() => null),
+      buildLiveAndComingUp(tz, userId).catch(() => null),
+      buildTodayCheckin(userId).catch(() => null),
+      computeHydrationSummary(userId).catch(() => null),
+      buildSleep(userId).catch(() => null),
+      buildStats(userId).catch(() => null),
+      Promise.resolve().then(() => require("../../helper/attendanceStats").streakDays(userId)).catch(() => null),
+      planStatusLine(userId).catch(() => null),
+      PlanImage.findOne({ where: { UserId: userId, status: true }, attributes: ["id"] }).catch(() => null),
+    ]);
+
+    const lines = [];
+    const c = cp && cp.cycle;
+    if (c) lines.push(`Cycle: day ${c.cycleDay} of about ${c.averageCycleLength}, ${c.phaseLabel}${c.phase === "menstrual" ? " (on her period)" : c.periodInDays != null ? `, period expected in about ${c.periodInDays} days` : ""}.`);
+    else lines.push("Cycle: no period date saved, so her phase is unknown.");
+
+    const live = lc && lc.live;
+    const next = lc && lc.comingUp && lc.comingUp[0];
+    if (live) lines.push(`Class right now: ${live.classType || "a class"}${live.trainerName ? ` with ${live.trainerName}` : ""}.`);
+    else if (next) {
+      const day = next.dayOffset === 0 ? "today" : next.dayOffset === 1 ? "tomorrow" : (next.weekday || "");
+      lines.push(`Next class: ${next.classType || "class"} ${day} at ${next.start || "?"}${next.trainerName ? ` with ${next.trainerName}` : ""}${next.level ? ` (${next.level} intensity)` : ""}.`);
+    }
+    if (stats) lines.push(`Classes attended this week: ${stats.workoutsThisWeek || 0}.`);
+    if (streak != null) lines.push(`Active-day streak: ${streak}.`);
+
+    const logs = [];
+    if (chk && chk.moodLevel) logs.push(`feeling ${MOOD_NAMES[chk.moodLevel] || chk.moodLevel}`);
+    if (hyd && hyd.consumedMl != null) logs.push(`water ${(hyd.consumedMl / 1000).toFixed(1)} of ${((hyd.targetMl || 0) / 1000).toFixed(1)} L`);
+    if (sleep && sleep.hoursToday != null) logs.push(`slept ${sleep.hoursToday} h`);
+    lines.push(logs.length ? `Today she logged: ${logs.join(", ")}.` : "Today she has not logged mood, water or sleep yet.");
+
+    if (plan) lines.push(plan);
+    if (pending) lines.push("She has a payment waiting for approval; her plan updates once it is confirmed.");
+    return lines.join(" ");
+  } catch (err) {
+    console.error("DashboardController.buildChatSnapshot:", err);
+    return null;
+  }
+}
+
+module.exports = { getDashboard, buildLiveAndComingUp, buildChatSnapshot }; // export: scripts/diag_home_classes.js
