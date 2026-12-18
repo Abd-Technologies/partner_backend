@@ -181,6 +181,77 @@ router.get("/crm/pending-slips", verifyCrmSigned, asyncMiddleware(async (req, re
   res.json(require("../helper/ApiResponse")("1", "Pending slips", { slips }));
 }));
 
+// GET /internal/crm/member-details?app_user_id= — Dec 2026 (Hannan): her
+//     classes, consultations (on time?), reviews and diet plan, for the
+//     "Her details" button in the CRM chat. Read-only; each part on its own.
+router.get("/crm/member-details", verifyCrmSigned, asyncMiddleware(async (req, res) => {
+  const M = require("../models");
+  const { Op } = require("sequelize");
+  const uid = parseInt(req.query.app_user_id, 10) || 0;
+  if (!uid) return res.json(require("../helper/ApiResponse")("0", "app_user_id required", {}));
+  const safe = (p) => p.catch((e) => ({ error: e.message }));
+  const since30 = new Date(Date.now() - 30 * 86400000);
+  const nameOf = async (id) => {
+    if (!id) return null;
+    const u = await M.User.findByPk(id, { attributes: ["firstName", "lastName"], raw: true }).catch(() => null);
+    return u ? `${u.firstName || ""} ${u.lastName || ""}`.trim() || null : null;
+  };
+
+  const classes = safe((async () => {
+    const total = await M.ClassAttendance.count({ where: { user_id: uid } });
+    const last30 = await M.ClassAttendance.count({ where: { user_id: uid, attended_at: { [Op.gte]: since30 } } });
+    const last = await M.ClassAttendance.findOne({ where: { user_id: uid }, order: [["attended_at", "DESC"]], attributes: ["attended_at"], raw: true });
+    const fb = await M.ClassFeedback.findAll({ where: { userId: uid }, order: [["classDate", "DESC"]], limit: 8, raw: true,
+      attributes: ["classDate", "className", "rating", "comment", "tags", "skipped", "minutesAttended", "earlyReason"] });
+    const rated = fb.filter((f) => f.rating && !f.skipped);
+    return {
+      total, last30, last_at: last ? last.attended_at : null,
+      avg_rating: rated.length ? Math.round((rated.reduce((s, f) => s + Number(f.rating), 0) / rated.length) * 10) / 10 : null,
+      recent: fb.map((f) => ({ date: f.classDate, name: f.className, rating: f.skipped ? null : f.rating, comment: f.comment || null, tags: f.tags || null, minutes: f.minutesAttended, left_early: f.earlyReason || null })),
+    };
+  })());
+
+  const consultations = safe((async () => {
+    const rows = await M.Appointment.findAll({ where: { userId: uid }, order: [["date", "DESC"]], limit: 6, raw: true,
+      attributes: ["id", "date", "status", "kind", "dietitionId", "dietitianStartedAt", "dietitianLateAlertAt", "clientNoShowAt", "meetDietitianAttended", "meetClientAttended", "attendanceFlag", "dietitianEndedAt", "reschedule"] });
+    const out = [];
+    for (const a of rows) {
+      const rv = await M.AppointmentReview.findOne({ where: { appointmentId: a.id }, attributes: ["rating", "comment"], raw: true }).catch(() => null);
+      out.push({
+        date: a.date, status: a.status, kind: a.kind || null, dietitian: await nameOf(a.dietitionId),
+        dietitian_late: !!a.dietitianLateAlertAt, she_no_show: !!a.clientNoShowAt,
+        started_at: a.dietitianStartedAt || null, ended_at: a.dietitianEndedAt || null,
+        dietitian_joined: a.meetDietitianAttended, she_joined: a.meetClientAttended, flag: a.attendanceFlag || null,
+        rescheduled: !!a.reschedule, review: rv ? { rating: rv.rating, comment: rv.comment || null } : null,
+      });
+    }
+    return out;
+  })());
+
+  const diet = safe((async () => {
+    const plan = M.DietPlan ? await M.DietPlan.findOne({ where: { userId: uid }, order: [["createdAt", "DESC"]], raw: true,
+      attributes: ["status", "activatedAt", "completedAt", "createdAt", "dietitianId", "planDays"] }) : null;
+    const pdf = M.PdfDietsForUserNew ? await M.PdfDietsForUserNew.findOne({ where: { userId: uid }, order: [["date", "DESC"]], raw: true, attributes: ["date", "dietStatus", "createdAt"] }).catch(() => null) : null;
+    return {
+      plan: plan ? { status: plan.status, made_at: plan.createdAt, active_from: plan.activatedAt, done_at: plan.completedAt, days: plan.planDays, dietitian: await nameOf(plan.dietitianId) } : null,
+      pdf: pdf ? { date: pdf.date, status: pdf.dietStatus, sent_at: pdf.createdAt } : null,
+    };
+  })());
+
+  const reviews = safe((async () => {
+    const app = await M.Review.findAll({ where: { userId: uid }, order: [["createdAt", "DESC"]], limit: 3, raw: true, attributes: ["value", "comment", "classReview", "createdAt"] }).catch(() => []);
+    const d7 = M.Day7Review ? await M.Day7Review.findOne({ where: { userId: uid }, order: [["createdAt", "DESC"]], raw: true,
+      attributes: ["satisfaction", "adherencePct", "difficultyLevel", "painReported", "flagged", "flagReasons", "createdAt"] }).catch(() => null) : null;
+    return {
+      app: app.map((r) => ({ stars: r.value, comment: r.comment || null, class_comment: r.classReview || null, at: r.createdAt })),
+      week: d7 ? { satisfaction: d7.satisfaction, adherence: d7.adherencePct, difficulty: d7.difficultyLevel, pain: !!d7.painReported, flagged: !!d7.flagged, flags: d7.flagReasons || null, at: d7.createdAt } : null,
+    };
+  })());
+
+  const [c, a, d, r] = await Promise.all([classes, consultations, diet, reviews]);
+  res.json(require("../helper/ApiResponse")("1", "Member details", { classes: c, consultations: a, diet: d, reviews: r }));
+}));
+
 router.post("/crm/payment-claims/run", verifyCrmSigned, asyncMiddleware(async (req, res) => {
   const { User } = require("../models");
   const u = await User.findOne({ where: { id: parseInt(req.body?.app_user_id, 10) || 0 }, attributes: ["id", "phone", "email", "userType"], raw: true });
