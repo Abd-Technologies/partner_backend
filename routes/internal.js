@@ -148,6 +148,39 @@ router.get("/crm/payment-claims", verifyCrmSigned, asyncMiddleware(async (req, r
   }
   res.json(require("../helper/ApiResponse")("1", "Payment claims", { links: out }));
 }));
+// GET /internal/crm/pending-slips?app_user_id=&phone=&email= — Dec 2026 (Hannan):
+//     her slips still waiting in Money > Slips to approve, so the CRM chat can
+//     show "slip waiting in app". Read-only.
+router.get("/crm/pending-slips", verifyCrmSigned, asyncMiddleware(async (req, res) => {
+  const { PlanImage, User, Plan, PriceDurations, MagicPaymentLink } = require("../models");
+  const { Op } = require("sequelize");
+  const tail = String(req.query.phone || "").replace(/\D/g, "").slice(-10);
+  const email = String(req.query.email || "").trim().toLowerCase();
+  const uid = parseInt(req.query.app_user_id, 10) || null;
+  const users = new Set(uid ? [uid] : []);
+  const uOr = [];
+  if (tail.length === 10) uOr.push({ phone: { [Op.like]: `%${tail}` } });
+  if (email.includes("@")) uOr.push({ email });
+  if (uOr.length) for (const u of await User.findAll({ where: { [Op.or]: uOr }, attributes: ["id"], limit: 5 })) users.add(u.id);
+  const lOr = [];
+  if (tail.length === 10) lOr.push({ phone: { [Op.like]: `%${tail}` } });
+  if (email.includes("@")) lOr.push({ email });
+  const links = lOr.length ? await MagicPaymentLink.findAll({ where: { [Op.or]: lOr }, attributes: ["id"], limit: 20 }) : [];
+  const or = [];
+  if (users.size) or.push({ UserId: { [Op.in]: [...users] } });
+  if (links.length) or.push({ magicPaymentLinkId: { [Op.in]: links.map((l) => l.id) } });
+  if (!or.length) return res.json(require("../helper/ApiResponse")("1", "Pending slips", { slips: [] }));
+  const rows = await PlanImage.findAll({
+    where: { status: true, [Op.or]: or },
+    attributes: ["id", "price", "createdAt", "UserId", "PlanId"],
+    include: [{ model: Plan, attributes: ["title"] }, { model: PriceDurations, attributes: ["duration"] }],
+    order: [["createdAt", "DESC"]],
+    limit: 10,
+  });
+  const slips = rows.map((r) => ({ id: r.id, price: r.price, createdAt: r.createdAt, user: r.UserId, plan: r.Plan ? r.Plan.title : null, duration: r.PriceDuration ? r.PriceDuration.duration : (r.PriceDurations ? r.PriceDurations.duration : null) }));
+  res.json(require("../helper/ApiResponse")("1", "Pending slips", { slips }));
+}));
+
 router.post("/crm/payment-claims/run", verifyCrmSigned, asyncMiddleware(async (req, res) => {
   const { User } = require("../models");
   const u = await User.findOne({ where: { id: parseInt(req.body?.app_user_id, 10) || 0 }, attributes: ["id", "phone", "email", "userType"], raw: true });
